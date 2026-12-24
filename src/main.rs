@@ -684,7 +684,7 @@ fn main() {
         Some("tiles-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::tiles_test() }
         Some("low-test") => { hip::init(gpu_wanted(&a)?)?; here!(low_test(a.pos.get(1).and_then(|n| n.parse().ok()).unwrap_or(200))) }
         Some("beside-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::beside_test() }
-        Some("spill-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::spill_test()?; here!(spill_test()) }
+        Some("spill-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::spill_test()?; here!(spill_test())?; muse::engine::spill_test() }
         Some("choose-test") => { hip::init(gpu_wanted(&a)?)?; here!(choose_test()) }
         Some("search-test") => { hip::init(gpu_wanted(&a)?)?; let p = a.pos.get(1).and_then(|n| n.parse().ok()); for n in p.map_or(vec![1990, 2050, 5003, 16384, 65537, 131070], |p| vec![p]) { here!(search_test(n, a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?))?; } Ok(()) }
         Some("kq-test") => { hip::init(gpu_wanted(&a)?)?; here!(kq_test()) }

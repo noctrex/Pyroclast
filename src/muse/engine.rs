@@ -7,7 +7,8 @@
 use super::draft::{Draft, BLOCK, DKEYS, QKV, RANK, TAPS};
 use super::model::*;
 use crate::grammar::Rules;
-use crate::hip::{self, Event, Kernel, Module, Ptr, Stream};
+use crate::hip::{self, Event, Kernel, Module, Ptr, Relay, Stream};
+use crate::mem;
 use crate::muse::eyes::Eyes;
 use crate::picture::{Picture, Reader};
 use crate::tok::muse::IMG;
@@ -32,10 +33,20 @@ const SLOT: usize = KEYS * 2; // bytes of the keys, and of the values, of one po
 const SLIDING: usize = LAYERS / 4 * 3;
 const HELD: usize = (WINDOW + 32) * 2 * SLOT * SLIDING; // bytes of a checkpoint; the draft model needs DHELD more
 const LEAST: f32 = 0.02; // chance that a guess and all before it are right
+const NO_PREFETCH: usize = usize::MAX;
 const FLAT: f32 = 0.7; // the draft model is surer than it is right: its scores are taken this much flatter
 const DSLOT: usize = DKEYS * 2;
 const DHELD: usize = (WINDOW + 32) * 2 * DSLOT * TAPS.len();
 const SPLIT: usize = 8; // DSPLIT in kernels/dflash.h
+
+// Streamed full-context KV: 4096-position blocks, a power-of-two window in VRAM, older blocks in page-locked RAM.
+const KV_POS: usize = 4096;
+const FULL_LAYERS: usize = LAYERS - SLIDING;
+const KV_K_BYTES: usize = KV_POS * SLOT;
+const FULL_BLOCK_LAYER: usize = 2 * KV_K_BYTES; // K then V of one full layer in one block
+const FULL_BLOCK: usize = FULL_LAYERS * FULL_BLOCK_LAYER; // all full layers in one block
+fn pow2_le(n: usize) -> usize { if n == 0 { 0 } else { 1 << (usize::BITS - 1 - n.leading_zeros()) } }
+fn full_index(layer: usize) -> usize { layer / 4 }
 
 // ---------------------------------------------------------------- kernel arguments (same layout as in kernels/)
 #[repr(C)] #[derive(Clone, Copy)] struct Mul { w: Ptr, s: Ptr, x: Ptr, sx: Ptr, y: Ptr, sy: Ptr, t: i32, k: i32, n: i32, stride: i32, scale: f32, parts: i32 }
@@ -47,6 +58,7 @@ const SPLIT: usize = 8; // DSPLIT in kernels/dflash.h
 #[repr(C)] #[derive(Clone, Copy)] struct Kept { k: Ptr, v: Ptr, ring: i32, width: i32, from: i32, pad: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Move { kept: Ptr, way: u64, pos: i32, n: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Attn { y: Ptr, wq: Ptr, wk: Ptr, turns: Ptr, k: Ptr, v: Ptr, q: Ptr, part: Ptr, dots: Ptr, x: Ptr, sx: Ptr, pos: i32, window: i32, ring: i32, t: i32, tree: Tree }
+#[repr(C)] #[derive(Clone, Copy)] struct AttnS { a: Attn, old: Ptr, first_pos: u32, pad: u32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Conv { x: Ptr, dyns: Ptr, base: Ptr, o: Ptr }
 #[repr(C)] #[derive(Clone, Copy)] struct Mix { y: Ptr, dyns: Ptr, base: Ptr, h: Ptr, wx: Ptr, x: Ptr, parts: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Look { y: Ptr, wq: Ptr, wk: Ptr, turns: Ptr, k: Ptr, v: Ptr, q: Ptr, part: Ptr, dots: Ptr, x: Ptr, pos: i32, from: i32, ring: i32, stride: i32, heads: i32, tree: i32, depth: [u8; WIDEST] }
@@ -58,7 +70,7 @@ const SPLIT: usize = 8; // DSPLIT in kernels/dflash.h
 #[repr(C, align(64))] struct Out { seq: AtomicU32, token: u32, overflow: u32, max_logit: f32 }
 
 macro_rules! kernels { ($($n:ident)*) => { struct Kernels { $($n: Kernel,)* } impl Kernels { fn new(m: &Module) -> Kernels { Kernels { $($n: m.get(stringify!($n)),)* } } } } }
-kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 p_turn p_attn p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put }
+kernels! { d_mul_q8 d_mul_k4 d_mul_k6 d_head d_head_k4 d_ffn1 p_mul_q8 p_mul_k4 p_mul_k6 p_ffn1 p_turn p_attn p_attn_s p_sum m_embed m_embed_k4 m_sums m_turn a_prep a_flash a_flash_s a_sum m_move t_hist t_pick t_count t_emit s_adjust s_max s_gum s_sum s_pick f_mul f_mul_wide f_ffn f_mul_k4 f_mul_wide_k4 f_ffn_k4 f_head f_head_k4 f_mul_bf16 f_conv f_turn f_prep f_attn f_join f_top f_pick f_score f_score_bf16 d_flag v_put }
 
 /// No branches: every token follows the one before it.
 const LINE: Tree = Tree { way: [0; WIDEST], depth: [0; WIDEST], on: 0, pad: 0 };
@@ -98,6 +110,20 @@ pub struct Engine {
     kv: Vec<(Ptr, Ptr)>, // keys and values of every block
     ctx: usize,
     ring: usize,         // positions the blocks with a window keep
+    win: usize,          // streamed: blocks of full-context KV kept in VRAM; 0 = off
+    win_mask: u32,
+    first: usize,        // streamed: oldest full-context block in the window (0..first are in the spill)
+    spill_host: *mut u8,
+    spill_blocks: usize,
+    spill_per_layer: usize,
+    spill_copy: Stream,
+    spill_src: Relay,
+    spill_dst: Relay,
+    stage_bufs: [Ptr; 2],
+    stage_ready: [Relay; 2],
+    stage_free: [Relay; 2],
+    stage_parity: usize,       // buffer of full layer 0 in the next graph
+    stage_prefetched: usize,   // spilled blocks already copied for the next graph's layer 0, or NO_PREFETCH
     tree: Tree,          // how the tokens of the pass follow each other
     kept: (Ptr, u32),    // for m_move: what belongs to the keys of every block, and the draft model's
     held: (usize, usize), // from .. to: the positions their rings hold now
@@ -107,7 +133,7 @@ pub struct Engine {
     pictures: Vec<(usize, Arc<Picture>)>, // of the next prompt, with the positions they start at
     eyes: Option<(Eyes, Stream, hip::Ferry)>,
     spared: usize,       // VRAM within the limits that the context does not take
-    desk: (Ptr, usize),  // the keys and values of the blocks without a window, in one piece: a picture is read there
+    desk: (Ptr, usize),  // the keys and values of the blocks without a window, in one piece: a picture is read there (or the streamed window)
     parked: Vec<Parked>,
     clock: u64,
     splits: Vec<usize>,  // positions of the next prompt to keep a checkpoint at
@@ -136,7 +162,6 @@ fn wait(o: &Out, seq: u32) { let t = Instant::now(); while o.seq.load(Acquire) !
 impl Engine {
     pub fn new(m: Model, draft: Option<Draft>, opt: Options) -> Result<Engine, String> {
         if opt.kv != crate::run::Kv::F16 { return Err(format!("--kv {}: Muse keeps its keys and values as f16 only", opt.kv.name())); }
-        if opt.kv_spill != 0 || opt.kv_window != 0 { return Err("--kv-spill and --kv-window: Muse keeps its whole context in VRAM and has no host spill".into()); }
         hip::bind_thread();
         if crate::hip::gpu().rdna4() || crate::hip::gpu().rdna2() { crate::probe::matrix_units()?; } // rather no answer than a wrong one
         let module = Module::load(hip::gpu().muse())?;
@@ -161,16 +186,78 @@ impl Engine {
             flash = Some(Flash { d, kv, taps: get(chunk * TAPS.len() * H * 2)?, pad: get(1 << 18)?, seen: (0, 0), top: 0, ids: hip::try_host_alloc(4096, true)? as _, best: hip::try_host_alloc(4096, true)? as _, scores: hip::try_host_alloc(BLOCK * RANK * 4, true)? as _, flag: hip::try_host_alloc(4096, true)? as _, seq: 0 });
         }
         let gib = |n: usize| n as f64 / (1u64 << 30) as f64;
+        let mib = |n: usize| n as f64 / (1u64 << 20) as f64;
         let room = opt.card.saturating_sub((opt.reserve * (1u64 << 30) as f64) as usize).saturating_sub(own.get()).min(hip::mem_info().0.saturating_sub(256 << 20));
-        let ctx = (room / ((LAYERS - SLIDING) * 2 * SLOT)).min(opt.ctx).min(m.ctx) / 1024 * 1024;
-        if ctx < 8192 { return Err(format!("not enough VRAM: the model takes {:.1} GiB, and with {:.1} GiB left for other programs there is room for {ctx} tokens only (8192 are needed). Close other programs or use a smaller --reserve", gib(own.get()), opt.reserve)); }
-        let desk = (LAYERS - SLIDING) * 2 * ctx * SLOT;
-        let spared = room.saturating_sub(desk);
-        let desk = (get(desk)?, desk);
-        for (j, x) in kv.iter_mut().enumerate().filter(|x| full(x.0)).map(|x| x.1).enumerate() { *x = (desk.0 + (2 * j * ctx * SLOT) as Ptr, desk.0 + ((2 * j + 1) * ctx * SLOT) as Ptr); }
+        let mut win = 0usize;
+        let mut win_mask = 0u32;
+        let mut spill_blocks = 0usize;
+        let mut spill_per_layer = 0usize;
+        let mut spill_host: *mut u8 = std::ptr::null_mut();
+        let mut stage_bufs = [0 as Ptr; 2];
+        let ctx: usize;
+        let desk: (Ptr, usize);
+        let spared: usize;
+        if opt.kv_spill == 0 {
+            ctx = (room / (FULL_LAYERS * 2 * SLOT)).min(opt.ctx).min(m.ctx) / 1024 * 1024;
+            if ctx < 8192 { return Err(format!("not enough VRAM: the model takes {:.1} GiB, and with {:.1} GiB left for other programs there is room for {ctx} tokens only (8192 are needed). Close other programs or use a smaller --reserve", gib(own.get()), opt.reserve)); }
+            let bytes = FULL_LAYERS * 2 * ctx * SLOT;
+            spared = room.saturating_sub(bytes);
+            desk = (get(bytes)?, bytes);
+            for (j, x) in kv.iter_mut().enumerate().filter(|x| full(x.0)).map(|x| x.1).enumerate() { *x = (desk.0 + (2 * j * ctx * SLOT) as Ptr, desk.0 + ((2 * j + 1) * ctx * SLOT) as Ptr); }
+        } else {
+            spill_blocks = opt.kv_spill / FULL_BLOCK;
+            if spill_blocks == 0 { return Err(format!("--kv-spill is smaller than one spill block ({:.2} MiB for --kv f16)", mib(FULL_BLOCK))); }
+            let spill_bytes = spill_blocks.checked_mul(FULL_BLOCK).ok_or("--kv-spill is too large")?;
+            let want = if opt.kv_window > 0 { pow2_le(opt.kv_window).max(1) } else { 0 };
+            let min_win = 1 + chunk.div_ceil(KV_POS);
+            let ctx_blocks = opt.ctx.min(m.ctx).div_ceil(KV_POS).max(1);
+            let afford = room / FULL_BLOCK;
+            if want > 0 {
+                win = want;
+                if win > afford { return Err(format!("--kv-window {}: at most {afford} blocks of {:.2} MiB fit in VRAM for the window with --kv f16", opt.kv_window, mib(FULL_BLOCK))); }
+                if win < min_win { return Err(format!("--kv-window {}: {win} blocks (a power of two) is fewer than --chunk {chunk} needs in the window ({min_win} blocks)", opt.kv_window)); }
+            } else {
+                // Keep the most context, then the largest window that fits its two staging buffers.
+                let mut best = (0usize, 0usize);
+                let mut w = pow2_le(ctx_blocks.max(min_win.next_power_of_two()));
+                while w >= min_win {
+                    if let Some(bytes) = w.checked_mul(FULL_BLOCK).filter(|&bytes| bytes <= room) {
+                        let stage_each = (room - bytes) / (2 * FULL_BLOCK_LAYER);
+                        let max_vram = (w + stage_each).saturating_mul(KV_POS);
+                        let max_spill = (w + spill_blocks).saturating_mul(KV_POS);
+                        let c = opt.ctx.min(m.ctx).min(max_vram).min(max_spill) / 1024 * 1024;
+                        if c >= 8192 && (c, w) > best { best = (c, w); }
+                    }
+                    w >>= 1;
+                }
+                if best.1 == 0 { return Err(format!("not enough VRAM for a streamed KV window: {afford} blocks of {:.2} MiB fit, at least {min_win} are needed with --chunk {chunk} (--kv f16)", mib(FULL_BLOCK))); }
+                win = best.1;
+            }
+            win_mask = (win - 1) as u32;
+            let window_bytes = win.checked_mul(FULL_BLOCK).ok_or("--kv-window is too large")?;
+            let stage_each = room.saturating_sub(window_bytes) / (2 * FULL_BLOCK_LAYER);
+            let max_vram = (win + stage_each).saturating_mul(KV_POS);
+            let max_spill = (win + spill_blocks).saturating_mul(KV_POS);
+            ctx = opt.ctx.min(m.ctx).min(max_vram).min(max_spill) / 1024 * 1024;
+            if ctx < 8192 { return Err(format!("not enough VRAM: the model takes {:.1} GiB, and with {:.1} GiB left for other programs there is room for {ctx} tokens only (8192 are needed). Close other programs or use a smaller --reserve", gib(own.get()), opt.reserve)); }
+            let (sh, _) = mem::gpu_host(spill_bytes).map_err(|e| format!("--kv-spill {:.2} GiB (--kv f16): {e}", gib(spill_bytes)))?;
+            spill_host = sh; spill_per_layer = spill_blocks * FULL_BLOCK_LAYER;
+            let spilled = ctx.div_ceil(KV_POS).saturating_sub(win);
+            let stage_bytes = spilled * FULL_BLOCK_LAYER;
+            let window_base = get(window_bytes)?;
+            let part = win * KV_POS * SLOT;
+            for (fi, layer) in (0..LAYERS).filter(|&i| full(i)).enumerate() {
+                kv[layer] = (window_base + (2 * fi * part) as Ptr, window_base + ((2 * fi + 1) * part) as Ptr);
+            }
+            stage_bufs = if stage_bytes > 0 { [get(stage_bytes)?, get(stage_bytes)?] } else { [0, 0] };
+            spared = room.saturating_sub(window_bytes + 2 * stage_bytes);
+            desk = (window_base, window_bytes);
+            eprintln!("  KV streaming (--kv f16): window of {} blocks ({:.2} MiB of VRAM, {:.2} MiB blocks), spill of {} blocks ({:.2} GiB of page-locked RAM)", win, mib(window_bytes), mib(FULL_BLOCK), spill_blocks, gib(spill_bytes));
+        }
         let main = Stream::new();
+        let spill_copy = Stream::new();
         let mut kept = vec![];
-        let own_keys = kv.iter().enumerate().map(|(i, &x)| (x, if full(i) { ctx } else { ring }, KEYS));
+        let own_keys = kv.iter().enumerate().map(|(i, &x)| (x, if full(i) { if win > 0 { win * KV_POS } else { ctx } } else { ring }, KEYS));
         for (x, ring, width) in own_keys.chain(flash.iter().flat_map(|f: &Flash| f.kv.iter().map(|&x| (x, ring, DKEYS)))) {
             for from in (0..width).step_by(256) { kept.push(Kept { k: x.0, v: x.1, ring: ring as i32, width: width as i32, from: from as i32, pad: 0 }); }
         }
@@ -185,7 +272,7 @@ impl Engine {
         let spare = (0..opt.checkpoints.clamp(2, 8)).map(|_| hip::try_host_alloc(HELD + if flash.is_some() { DHELD } else { 0 }, false)).collect::<Result<_, _>>()?;
         Ok(Engine {
             flash,
-            k, _module: module, main, sc, kv, ctx, ring, tree: LINE, kept: (kept_at, kept.len() as u32), held: (0, 0), tokens: vec![], marks: vec![], spare, parked: vec![], clock: 0, pictures: vec![], eyes: None, spared, desk, splits: vec![],
+            k, _module: module, main, sc, kv, ctx, ring, win, win_mask, first: 0, spill_host, spill_blocks, spill_per_layer, spill_copy, spill_src: Relay::new(), spill_dst: Relay::new(), stage_bufs, stage_ready: [Relay::new(), Relay::new()], stage_free: [Relay::new(), Relay::new()], stage_parity: 0, stage_prefetched: NO_PREFETCH, tree: LINE, kept: (kept_at, kept.len() as u32), held: (0, 0), tokens: vec![], marks: vec![], spare, parked: vec![], clock: 0, pictures: vec![], eyes: None, spared, desk, splits: vec![],
             h_ids: hip::try_host_alloc((ctx + WIDEST) * 4, true)? as _, outs: hip::try_host_alloc(WIDEST * 64, true)? as _, h_adjust: std::ptr::null_mut(),
             step: 0, ev: std::array::from_fn(|_| Event::new()), look: Lookup::default(), usual: 0..VOCAB as u32, cancel: Arc::default(),
             opt: Options { chunk, park: opt.park.min(opt.ram.map_or(usize::MAX, |r| r / 2)), ..opt }, own: own.get(), m, stats: Stats::default(), times: [0.0; 6],
@@ -220,24 +307,43 @@ impl Engine {
     }
     /// One pass over the `n` tokens whose ids are at `ids`, from position `pos` on. Afterwards sc.x has the input of the output
     /// head, unless `blind`: then only the caches are of interest.
-    fn graph(&self, ids: Ptr, pos: usize, n: usize, prompt: bool, blind: bool) {
+    fn graph(&mut self, ids: Ptr, pos: usize, n: usize, prompt: bool, blind: bool) {
         use crate::gguf::Q4_K;
+        let parity = self.stage_parity & 1;
         let (m, s, k, sc) = (&self.m, &self.main, &self.k, &self.sc);
         let t = n as u32;
         let turn = |y: Ptr, wy: Ptr, wx: Ptr, sums: bool, parts: usize, tap: Ptr| s.launch(if prompt { k.p_turn } else { k.m_turn }, (t, 1), if prompt { 224 } else { 256 }, &Turn { y, wy, h: sc.h, wx, x: sc.x, sx: if sums && !prompt { sc.sx } else { 0 }, tap, parts: if prompt { 1 } else { parts as i32 } });
         self.embed(ids, sc.h, 0, n);
         self.place_pictures(pos, n);
+        if self.win > 0 && self.first > 0 && self.stage_bufs[0] != 0 && self.stage_prefetched != self.first { self.prefetch_layer(3, parity); }
+        self.stage_prefetched = NO_PREFETCH;
         turn(0, 0, m.blocks[0].norm, !prompt && m.blocks[0].qkgv.ty == Q4_K, 1, 0);
         for (i, b) in m.blocks.iter().enumerate() {
             // Queued work reaches the GPU only when it is handed over: the first blocks go at once.
             if !prompt && matches!(i, 1 | 6 | 20) { s.hand_over(self.ev[3]); }
             // a_sum and m_turn already leave the block sums of sc.att and sc.x, so Q4_K matmuls take them from there
             self.mul(&b.qkgv, sc.x, if !prompt && b.qkgv.ty == Q4_K { sc.sx } else { 0 }, sc.y, n, 1.0, prompt);
-            let (window, ring) = if full(i) { (1 << 30, self.ctx) } else { (WINDOW, self.ring) };
+            let mut old = 0;
+            if full(i) && self.win > 0 {
+                let fi = full_index(i);
+                let cur = (fi + parity) & 1;
+                if self.first > 0 && self.stage_bufs[0] != 0 {
+                    self.main.wait_event(self.stage_ready[cur].last());
+                    old = self.stage_bufs[cur];
+                }
+                let next = (fi + 1) * 4 + 3;
+                if next < LAYERS { self.prefetch_layer(next, (fi + 1 + parity) & 1); }
+                else if self.first > 0 && self.stage_bufs[0] != 0 {
+                    self.prefetch_layer(3, parity ^ 1);
+                    self.stage_prefetched = self.first;
+                }
+            }
+            let window = if full(i) { 1 << 30 } else { WINDOW };
+            let ring = if full(i) { if self.win > 0 { self.win * KV_POS } else { self.ctx } } else { self.ring };
             let a = Attn { y: sc.y, wq: b.q_norm, wk: b.k_norm, turns: if full(i) { 0 } else { sc.turns }, k: self.kv[i].0, v: self.kv[i].1, q: sc.q, part: sc.part, dots: sc.dots, x: sc.att, sx: if prompt { 0 } else { sc.sx }, pos: pos as i32, window: window as i32, ring: ring as i32, t: n as i32, tree: self.tree };
             s.launch(k.a_prep, ((HEADS + KEYH) as u32, t), 128, &a);
             if blind && i + 1 == LAYERS { return; }
-            self.look(&a, n, prompt);
+            self.look(&a, i, n, prompt, old);
             self.mul(&b.out, sc.att, if !prompt && b.out.ty == Q4_K { sc.sx } else { 0 }, sc.y, n, 1.0, prompt);
             turn(sc.y, b.post, b.ffn_norm, true, 1, 0);
             self.launch_mul(if prompt { k.p_ffn1 } else { k.d_ffn1 }, &b.pair, Mul { w: b.pair.w, s: 0, x: sc.x, sx: sc.sx, y: sc.mid, sy: sc.sums, t: n as i32, k: H as i32, n: b.pair.n as i32, stride: MIDDLE as i32, scale: 1.0, parts: 1 }, prompt);
@@ -261,12 +367,15 @@ impl Engine {
         }
     }
     /// Attention of `n` tokens whose queries, keys and values are ready.
-    fn look(&self, a: &Attn, n: usize, prompt: bool) {
+    fn look(&self, a: &Attn, layer: usize, n: usize, prompt: bool, old: Ptr) {
         let (batch, parts) = if prompt { (PROMPT_BATCH, PROMPT_PARTS) } else { (BATCH, PARTS) };
         for from in (0..n).step_by(batch) {
             let t = (n - from).min(batch);
             let a = Attn { y: a.y + (from * QKGV * 4) as Ptr, q: a.q + (from * ATT * 4) as Ptr, x: a.x + (from * ATT * 2) as Ptr, pos: a.pos + from as i32, t: t as i32, ..*a };
-            if prompt { self.main.launch(self.k.p_attn, ((HEADS / 8 * parts) as u32, groups(t, 4)), 128, &a); } else { self.main.launch(self.k.a_flash, ((HEADS / 8 * parts) as u32, t as u32), 64, &a); }
+            if self.win > 0 && full(layer) && self.first > 0 {
+                let sa = AttnS { a, old, first_pos: (self.first * KV_POS) as u32, pad: 0 };
+                if prompt { self.main.launch(self.k.p_attn_s, ((HEADS / 8 * parts) as u32, groups(t, 4)), 128, &sa); } else { self.main.launch(self.k.a_flash_s, ((HEADS / 8 * parts) as u32, t as u32), 64, &sa); }
+            } else if prompt { self.main.launch(self.k.p_attn, ((HEADS / 8 * parts) as u32, groups(t, 4)), 128, &a); } else { self.main.launch(self.k.a_flash, ((HEADS / 8 * parts) as u32, t as u32), 64, &a); }
             self.main.launch(if prompt { self.k.p_sum } else { self.k.a_sum }, (HEADS as u32, t as u32), 128, &a);
         }
     }
@@ -285,6 +394,141 @@ impl Engine {
         self.head_ready(x, n);
     }
     fn wrote(&mut self, pos: usize, n: usize) { self.held = (self.held.0.max((pos + n).saturating_sub(self.ring)), pos + n); }
+
+    // ------------------------------------------------------------ streamed full-context KV
+    /// Copies the blocks that leave the window to the host spill before anything overwrites their slots.
+    fn advance_kv(&mut self, end: usize) {
+        if self.win == 0 { return; }
+        let blocks = end.div_ceil(KV_POS).max(1);
+        let target = blocks.saturating_sub(self.win);
+        if target <= self.first { return; }
+        if target > self.spill_blocks { panic!("KV streaming: a context of {end} positions needs {target} spill blocks, the spill holds {}", self.spill_blocks); }
+        let check = std::env::var_os("PYROCLAST_SPILL_SUMS").is_some();
+        self.spill_src.record(&self.main);
+        self.spill_copy.wait_event(self.spill_src.last());
+        for b in self.first..target {
+            let slot = b & self.win_mask as usize;
+            for layer in (0..LAYERS).filter(|&i| full(i)) {
+                let fi = full_index(layer);
+                let (kptr, vptr) = self.kv[layer];
+                let src_k = kptr + (slot * KV_POS * SLOT) as Ptr;
+                let src_v = vptr + (slot * KV_POS * SLOT) as Ptr;
+                let dst = unsafe { self.spill_host.add(fi * self.spill_per_layer + b * FULL_BLOCK_LAYER) };
+                self.spill_copy.copy_d2h(dst, src_k, KV_K_BYTES);
+                self.spill_copy.copy_d2h(unsafe { dst.add(KV_K_BYTES) }, src_v, KV_K_BYTES);
+                if check {
+                    self.spill_copy.sync();
+                    let mut back = vec![0u8; KV_K_BYTES];
+                    self.spill_copy.copy_d2h(back.as_mut_ptr(), src_k, KV_K_BYTES);
+                    self.spill_copy.sync();
+                    if back.as_slice() != unsafe { std::slice::from_raw_parts(dst, KV_K_BYTES) } { panic!("spilled block {b} layer {layer} K differs from its window slot"); }
+                    self.spill_copy.copy_d2h(back.as_mut_ptr(), src_v, KV_K_BYTES);
+                    self.spill_copy.sync();
+                    if back.as_slice() != unsafe { std::slice::from_raw_parts(dst.add(KV_K_BYTES), KV_K_BYTES) } { panic!("spilled block {b} layer {layer} V differs from its window slot"); }
+                }
+            }
+        }
+        self.first = target;
+        self.spill_dst.record(&self.spill_copy);
+        self.main.wait_event(self.spill_dst.last());
+    }
+    /// Starts fetching the spilled blocks of one full layer into staging buffer `buf`; attention waits for it first.
+    fn prefetch_layer(&self, layer: usize, buf: usize) {
+        if self.win == 0 || self.stage_bufs[0] == 0 || self.first == 0 { return; }
+        let n = self.first * FULL_BLOCK_LAYER;
+        let stage = self.stage_bufs[buf];
+        let src = unsafe { self.spill_host.add(full_index(layer) * self.spill_per_layer) };
+        self.stage_free[buf].record(&self.main);
+        self.spill_copy.wait_event(self.stage_free[buf].last());
+        self.spill_copy.copy_h2d(stage, src, n);
+        self.stage_ready[buf].record(&self.spill_copy);
+    }
+    /// Saves the full-layer history of the current conversation into a parked conversation's buffer.
+    fn save_stream_full(&self, n: usize, room: usize, buf: *mut u8) {
+        let (positions, stride) = (n.min(room), room * SLOT);
+        let blocks_total = positions.div_ceil(KV_POS);
+        let mut fi = 0;
+        for layer in (0..LAYERS).filter(|&i| full(i)) {
+            let (kptr, vptr) = self.kv[layer];
+            let part_k = unsafe { buf.add((2 * fi) * stride) };
+            let part_v = unsafe { buf.add((2 * fi + 1) * stride) };
+            let layer_host = unsafe { self.spill_host.add(fi * self.spill_per_layer) };
+            for b in 0..self.first.min(blocks_total) {
+                let src = unsafe { layer_host.add(b * FULL_BLOCK_LAYER) };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src, part_k.add(b * KV_POS * SLOT), KV_K_BYTES);
+                    std::ptr::copy_nonoverlapping(src.add(KV_K_BYTES), part_v.add(b * KV_POS * SLOT), KV_K_BYTES);
+                }
+            }
+            for b in self.first..blocks_total {
+                let start = b * KV_POS;
+                let count = (positions - start).min(KV_POS);
+                if count == 0 { continue; }
+                let slot = b & self.win_mask as usize;
+                self.main.copy_d2h(unsafe { part_k.add(start * SLOT) }, kptr + (slot * KV_POS * SLOT) as Ptr, count * SLOT);
+                self.main.copy_d2h(unsafe { part_v.add(start * SLOT) }, vptr + (slot * KV_POS * SLOT) as Ptr, count * SLOT);
+            }
+            fi += 1;
+        }
+        self.main.sync();
+    }
+    /// Restores a parked conversation's full-layer history into the active spill and window.
+    fn restore_stream_full(&mut self, p: &Parked, keep: usize) {
+        let room = p.tokens.len().next_multiple_of(16);
+        let stride = room * SLOT;
+        let blocks_keep = keep.div_ceil(KV_POS);
+        let first = blocks_keep.saturating_sub(self.win);
+        let keep_round = keep.next_multiple_of(16);
+        let load_blocks = keep_round.div_ceil(KV_POS);
+        let mut fi = 0;
+        for layer in (0..LAYERS).filter(|&i| full(i)) {
+            let (kptr, vptr) = self.kv[layer];
+            let part_k = unsafe { p.kv.add((2 * fi) * stride) };
+            let part_v = unsafe { p.kv.add((2 * fi + 1) * stride) };
+            let layer_host = unsafe { self.spill_host.add(fi * self.spill_per_layer) };
+            for b in 0..first {
+                let dst = unsafe { layer_host.add(b * FULL_BLOCK_LAYER) };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(part_k.add(b * KV_POS * SLOT), dst, KV_K_BYTES);
+                    std::ptr::copy_nonoverlapping(part_v.add(b * KV_POS * SLOT), dst.add(KV_K_BYTES), KV_K_BYTES);
+                }
+            }
+            for b in first..load_blocks {
+                let start = b * KV_POS;
+                let end = keep_round.min(start + KV_POS);
+                if end <= start { continue; }
+                let count = end - start;
+                let slot = b & self.win_mask as usize;
+                self.main.copy_h2d(kptr + (slot * KV_POS * SLOT) as Ptr, unsafe { part_k.add(start * SLOT) as *const u8 }, count * SLOT);
+                self.main.copy_h2d(vptr + (slot * KV_POS * SLOT) as Ptr, unsafe { part_v.add(start * SLOT) as *const u8 }, count * SLOT);
+            }
+            fi += 1;
+        }
+        self.first = first;
+        self.stage_prefetched = NO_PREFETCH;
+        self.main.sync();
+    }
+    /// Truncates the streamed full-layer state to `pos` tokens, restoring any blocks that become resident again.
+    fn truncate_stream_full(&mut self, pos: usize) {
+        if self.win == 0 { return; }
+        let blocks = pos.div_ceil(KV_POS);
+        let target = blocks.saturating_sub(self.win);
+        if target < self.first {
+            let end = self.first.min(blocks);
+            for b in target..end {
+                let slot = b & self.win_mask as usize;
+                for layer in (0..LAYERS).filter(|&i| full(i)) {
+                    let fi = full_index(layer);
+                    let (kptr, vptr) = self.kv[layer];
+                    let src = unsafe { self.spill_host.add(fi * self.spill_per_layer + b * FULL_BLOCK_LAYER) };
+                    self.main.copy_h2d(kptr + (slot * KV_POS * SLOT) as Ptr, src, KV_K_BYTES);
+                    self.main.copy_h2d(vptr + (slot * KV_POS * SLOT) as Ptr, unsafe { src.add(KV_K_BYTES) }, KV_K_BYTES);
+                }
+            }
+            self.main.sync();
+        }
+        self.first = target;
+    }
 
     // ------------------------------------------------------------ the draft model
     /// y = W x, both of up to 16 tokens; returns in how many parts y is.
@@ -463,6 +707,7 @@ impl Engine {
     }
     /// Time of every kernel of a writing pass: each kind over all blocks, a few times in a row.
     fn timeline(&mut self) {
+        if self.win > 0 { println!("timeline: not available with --kv-spill"); return; }
         use crate::gguf::{Q4_K, Q8_0};
         let bytes = |m: &Mat| m.n * m.k / 32 * if m.ty == Q8_0 { 34 } else if m.ty == Q4_K { 18 } else { 26 } + if m.ty == Q8_0 { 0 } else { m.n * m.k / 64 };
         for n in [1usize, 7, 16] {
@@ -538,7 +783,7 @@ impl Engine {
         };
         time("keys and queries", 0, &|| for i in 0..LAYERS { s.launch(k.a_prep, ((HEADS + KEYH) as u32, n as u32), 128, &look(i)); });
         for (name, all) in [("attention, windows", false), ("attention, whole", true)] {
-            time(name, 0, &|| for i in (0..LAYERS).filter(|&i| full(i) == all) { self.look(&look(i), n, true); });
+            time(name, 0, &|| for i in (0..LAYERS).filter(|&i| full(i) == all) { self.look(&look(i), i, n, true, 0); });
         }
         time("between", 0, &|| for b in &m.blocks { for _ in 0..2 { s.launch(k.p_turn, (n as u32, 1), 224, &Turn { y: sc.y, wy: b.post, h: sc.h, wx: b.norm, x: sc.x, sx: 0, tap: 0, parts: 1 }); } });
         if let Some(ms) = drafting { all += ms; told.push(format!("draft model {ms:.1} ms")); }
@@ -549,9 +794,11 @@ impl Engine {
     /// Queues a pass over `ids` and hands it to the GPU.
     fn pass(&mut self, ids: &[u32], sample: Option<(&Sampling, &[f32], &[usize])>, logits: bool) {
         let (pos, n) = (self.tokens.len(), ids.len());
+        if self.win > 0 { self.advance_kv(pos + n); }
         let at = unsafe { self.h_ids.add(self.ctx) };
         for (i, &id) in ids.iter().enumerate() { unsafe { *at.add(i) = word(id) }; }
         self.graph(p(at), pos, n, false, false);
+        self.stage_parity ^= 1;
         if logits || sample.is_some() { self.head_ready(self.sc.x, n); }
         self.step = self.step.wrapping_add(1).max(1);
         if let Some((sp, us, adjust)) = sample { self.draw(n, sp, us, adjust); }
@@ -701,6 +948,18 @@ impl Engine {
             eyes.read(p, at, self.main, *copy, ferry);
             return hip::free(at);
         }
+        if self.win > 0 {
+            let locked = hip::try_host_alloc(room, false).ok();
+            let mut plain = vec![0u8; if locked.is_none() { room } else { 0 }];
+            let kept = locked.unwrap_or(plain.as_mut_ptr());
+            self.main.copy_d2h(kept, self.desk.0, room);
+            self.main.sync();
+            eyes.read(p, self.desk.0, self.main, *copy, ferry);
+            self.main.copy_h2d(self.desk.0, kept, room);
+            self.main.sync();
+            if let Some(b) = locked { hip::host_free(b); }
+            return;
+        }
         let size = n * SLOT * 2 * (LAYERS - SLIDING);
         let locked = if n > 0 { hip::try_host_alloc(size, false).ok() } else { None };
         let mut plain = vec![0u8; if locked.is_none() { size } else { 0 }];
@@ -715,6 +974,7 @@ impl Engine {
     /// rings no longer reach back far enough.
     fn back_to(&mut self, same: usize) {
         self.main.sync();
+        if self.win > 0 { self.spill_copy.sync(); }
         while self.marks.last().is_some_and(|m| m.pos > same) { let m = self.marks.pop().unwrap(); self.spare.push(m.buf); }
         let mut pos = same;
         if same.saturating_sub(WINDOW) < self.held.0 {
@@ -727,6 +987,7 @@ impl Engine {
         self.held.1 = pos;
         if let Some(f) = &mut self.flash { f.seen = (f.seen.0.min(pos), f.seen.1.min(pos)); }
         self.tokens.truncate(pos);
+        self.truncate_stream_full(pos);
     }
     /// Before `prepare`: if `ids` goes on from a conversation set aside in RAM, brings that one back; if it would overwrite much of
     /// the present one, sets that one aside first. Returns whether one was brought back.
@@ -781,7 +1042,8 @@ impl Engine {
         }
         let Ok(kv) = hip::try_host_alloc(size, false) else { return };
         self.main.sync();
-        self.whole(room, room, kv, false);
+        if self.win > 0 { self.spill_copy.sync(); }
+        if self.win > 0 { self.save_stream_full(room, room, kv); } else { self.whole(room, room, kv, false); }
         self.main.sync();
         let (mut marks, mut rest) = (vec![], vec![]);
         for (i, m) in std::mem::take(&mut self.marks).into_iter().enumerate() { if m.base || i >= last { marks.push(m) } else { rest.push(m) } }
@@ -791,14 +1053,16 @@ impl Engine {
         self.parked.push(Parked { tokens: std::mem::take(&mut self.tokens), kv, size, marks, used: self.clock });
         // nothing of it is left here
         self.held = (0, 0);
+        if self.win > 0 { self.first = 0; self.stage_prefetched = NO_PREFETCH; }
         if let Some(f) = &mut self.flash { f.seen = (0, 0); f.top = 0; }
     }
     /// Goes on from the first `keep` tokens of `p`, where it has a checkpoint. A copy stays in RAM if most of it lies beyond.
     fn bring_back(&mut self, mut p: Parked, keep: usize) {
         self.main.sync();
+        if self.win > 0 { self.spill_copy.sync(); }
         let old = std::mem::take(&mut self.marks);
         self.recycle(old);
-        self.whole(keep.next_multiple_of(16), p.tokens.len().next_multiple_of(16), p.kv, true);
+        if self.win > 0 { self.restore_stream_full(&p, keep); } else { self.whole(keep.next_multiple_of(16), p.tokens.len().next_multiple_of(16), p.kv, true); }
         let i = p.marks.iter().position(|m| m.pos == keep).unwrap();
         self.window(keep, p.marks[i].buf, true);
         self.main.sync();
@@ -870,9 +1134,11 @@ impl Engine {
             let split = self.splits.iter().copied().filter(|&s| s >= now + 256 && s < end).min().map(|s| s - now);
             let t = (ids.len() - at).min(self.opt.chunk).min(split.unwrap_or(usize::MAX));
             if sent >= 2 { self.ev[sent % 2].wait(); } // at most two chunks ahead of the GPU, so that a cancelled prompt ends soon
+            if self.win > 0 { self.advance_kv(now + t); }
             let place = unsafe { self.h_ids.add(now) };
             for (i, &id) in ids[at..at + t].iter().enumerate() { unsafe { *place.add(i) = word(id) }; }
             self.graph(p(place), now, t, true, logits.is_none());
+            self.stage_parity ^= 1;
             // the draft model needs the last WINDOW tokens before the end, or before a checkpoint
             if logits.is_none() { let from = split.map_or(end, |s| now + s).saturating_sub(WINDOW).clamp(now, now + t); self.remember(from - now, from, now + t - from); }
             self.main.record(self.ev[sent % 2]);
@@ -893,6 +1159,7 @@ impl Engine {
             else if logits.is_none() && rest >= 64 && (rest < self.opt.chunk + 64 || (now + t) / 8192 > now / 8192) { self.mark(rest < self.opt.chunk + 64 && ids.len() >= 4096); } // the end of a long document is worth keeping
         }
         self.main.sync();
+        if self.win > 0 { self.spill_copy.sync(); }
         self.times[5] += t0.elapsed().as_secs_f64();
     }
 }
@@ -903,7 +1170,7 @@ impl crate::run::Engine for Engine {
     fn feed(&mut self, ids: &[u32], n: usize, logits: Option<&mut dyn FnMut(&[f32])>) { Engine::feed(self, ids, n, logits) }
     fn prefill(&mut self, ids: &[u32]) { Engine::prefill(self, ids, None) }
     fn prefill_logits(&mut self, ids: &[u32], from: usize, f: &mut dyn FnMut(&[f32])) { Engine::prefill(self, ids, Some((from, f))) }
-    fn reset(&mut self) { self.main.sync(); if let Some(f) = &mut self.flash { f.seen = (0, 0); f.top = 0; } self.tokens.clear(); self.held = (0, 0); while let Some(m) = self.marks.pop() { self.spare.push(m.buf); } }
+    fn reset(&mut self) { self.main.sync(); if self.win > 0 { self.spill_copy.sync(); self.first = 0; self.stage_parity = 0; self.stage_prefetched = NO_PREFETCH; } if let Some(f) = &mut self.flash { f.seen = (0, 0); f.top = 0; } self.tokens.clear(); self.held = (0, 0); while let Some(m) = self.marks.pop() { self.spare.push(m.buf); } }
     fn switch_to(&mut self, ids: &[u32]) -> bool { Engine::switch_to(self, ids) }
     fn split_at(&mut self, pos: usize) { if pos >= 1024 { self.splits.push(pos); } }
     fn width(&self) -> usize { H }
@@ -930,4 +1197,96 @@ impl crate::run::Engine for Engine {
     fn verify_experts(&mut self) -> Result<String, String> { Ok("no experts in this model".into()) }
     fn profile(&mut self) { println!("not available for this model"); }
     fn timeline(&mut self) { Engine::timeline(self) }
+}
+
+/// `pyroclast spill-test`: streamed Muse attention against the normal kernels on made-up data.
+pub fn spill_test() -> Result<(), String> {
+    use crate::gguf::f32_to_f16;
+    let module = Module::load(hip::gpu().muse())?;
+    let s = Stream::new();
+    let (k_flash, k_flash_s, k_sum, k_p_attn, k_p_attn_s, k_p_sum) = (module.get("a_flash"), module.get("a_flash_s"), module.get("a_sum"), module.get("p_attn"), module.get("p_attn_s"), module.get("p_sum"));
+    let total = KV_POS + 640; // block 0 is spilled, block 1 is in the window
+    let ring = 2 * KV_POS;
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; ((seed >> 40) as f32 / 16777216.0) * 2.0 - 1.0 };
+    let mut kb = vec![0u8; total * SLOT];
+    let mut vb = vec![0u8; total * SLOT];
+    for i in 0..total * KEYS {
+        let x = f32_to_f16(rnd() * 0.5).to_le_bytes();
+        kb[2 * i..2 * i + 2].copy_from_slice(&x);
+    }
+    for i in 0..total * KEYS {
+        let x = f32_to_f16(rnd() * 0.5).to_le_bytes();
+        vb[2 * i..2 * i + 2].copy_from_slice(&x);
+    }
+    let upload = |b: &[u8]| -> Ptr { let p = hip::malloc(b.len()); s.copy_h2d(p, b.as_ptr(), b.len()); p };
+    let mut wk = vec![0u8; ring * SLOT];
+    let mut wv = vec![0u8; ring * SLOT];
+    let off = KV_POS * SLOT;
+    let tail = (total - KV_POS) * SLOT;
+    wk[off..off + tail].copy_from_slice(&kb[off..off + tail]);
+    wv[off..off + tail].copy_from_slice(&vb[off..off + tail]);
+    let mut block = vec![0u8; FULL_BLOCK_LAYER];
+    block[..KV_K_BYTES].copy_from_slice(&kb[..KV_K_BYTES]);
+    block[KV_K_BYTES..].copy_from_slice(&vb[..KV_K_BYTES]);
+    let (nk, nv) = (upload(&kb), upload(&vb));
+    let (wk_dev, wv_dev) = (upload(&wk), upload(&wv));
+    let (stage, spill) = (upload(&block), upload(&block));
+    let read = |p: Ptr, n: usize| -> Vec<u8> { let mut v = vec![0u8; n]; s.copy_d2h(v.as_mut_ptr(), p, n); s.sync(); v };
+    let f32_buf = |n: usize, gen: &mut dyn FnMut() -> f32| -> Ptr {
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n { v.push(gen()); }
+        let p = hip::malloc(n * 4);
+        s.copy_h2d(p, v.as_ptr() as _, n * 4);
+        p
+    };
+    let same = |name: &str, a: Ptr, b: Ptr, n: usize| -> Result<(), String> {
+        if read(a, n) != read(b, n) { return Err(format!("spill-test (Muse): {name} differs")); }
+        Ok(())
+    };
+    // Decode: one token at position total - 1, over all positions including block 0 in host spill.
+    {
+        let (t, pos) = (1usize, total - 1);
+        let q = f32_buf(t * HEADS * HD, &mut rnd);
+        let y = f32_buf(t * QKGV, &mut rnd);
+        let (part_n, dots_n, x_n) = (hip::malloc(t * PARTS * HEADS * HD * 4), hip::malloc(t * PARTS * HEADS * 8), hip::malloc(t * ATT * 2));
+        let (part_s, dots_s, x_s) = (hip::malloc(t * PARTS * HEADS * HD * 4), hip::malloc(t * PARTS * HEADS * 8), hip::malloc(t * ATT * 2));
+        let (part_b, dots_b, x_b) = (t * PARTS * HEADS * HD * 4, t * PARTS * HEADS * 8, t * ATT * 2);
+        for (p, n) in [(part_n, part_b), (dots_n, dots_b), (x_n, x_b), (part_s, part_b), (dots_s, dots_b), (x_s, x_b)] { s.zero(p, n); }
+        let an = Attn { y, wq: 0, wk: 0, turns: 0, k: nk, v: nv, q, part: part_n, dots: dots_n, x: x_n, sx: 0, pos: pos as i32, window: 1 << 30, ring: total as i32, t: 1, tree: LINE };
+        s.launch(k_flash, ((HEADS / 8 * PARTS) as u32, 1), 64, &an);
+        s.launch(k_sum, (HEADS as u32, 1), 128, &an);
+        let a_s = Attn { k: wk_dev, v: wv_dev, part: part_s, dots: dots_s, x: x_s, ring: ring as i32, ..an };
+        let as_ = AttnS { a: a_s, old: spill, first_pos: KV_POS as u32, pad: 0 };
+        s.launch(k_flash_s, ((HEADS / 8 * PARTS) as u32, 1), 64, &as_);
+        s.launch(k_sum, (HEADS as u32, 1), 128, &a_s);
+        s.sync();
+        same("decode x", x_n, x_s, x_b)?;
+        same("decode part", part_n, part_s, part_b)?;
+        same("decode dots", dots_n, dots_s, dots_b)?;
+    }
+    // Prompt: eight tokens ending at the end of the first window block, reading staged block 0 and window block 1.
+    {
+        let (t, pos) = (8usize, total - 8);
+        let q = f32_buf(t * HEADS * HD, &mut rnd);
+        let y = f32_buf(t * QKGV, &mut rnd);
+        let (part_n, dots_n, x_n) = (hip::malloc(t * PROMPT_PARTS * HEADS * HD * 4), hip::malloc(t * PROMPT_PARTS * HEADS * 8), hip::malloc(t * ATT * 2));
+        let (part_s, dots_s, x_s) = (hip::malloc(t * PROMPT_PARTS * HEADS * HD * 4), hip::malloc(t * PROMPT_PARTS * HEADS * 8), hip::malloc(t * ATT * 2));
+        let (part_b, dots_b, x_b) = (t * PROMPT_PARTS * HEADS * HD * 4, t * PROMPT_PARTS * HEADS * 8, t * ATT * 2);
+        for (p, n) in [(part_n, part_b), (dots_n, dots_b), (x_n, x_b), (part_s, part_b), (dots_s, dots_b), (x_s, x_b)] { s.zero(p, n); }
+        let grid = ((HEADS / 8 * PROMPT_PARTS) as u32, groups(t, 4));
+        let an = Attn { y, wq: 0, wk: 0, turns: 0, k: nk, v: nv, q, part: part_n, dots: dots_n, x: x_n, sx: 0, pos: pos as i32, window: 1 << 30, ring: total as i32, t: t as i32, tree: LINE };
+        s.launch(k_p_attn, grid, 128, &an);
+        s.launch(k_p_sum, (HEADS as u32, t as u32), 128, &an);
+        let a_s = Attn { k: wk_dev, v: wv_dev, part: part_s, dots: dots_s, x: x_s, ring: ring as i32, ..an };
+        let as_ = AttnS { a: a_s, old: stage, first_pos: KV_POS as u32, pad: 0 };
+        s.launch(k_p_attn_s, grid, 128, &as_);
+        s.launch(k_p_sum, (HEADS as u32, t as u32), 128, &a_s);
+        s.sync();
+        same("prompt x", x_n, x_s, x_b)?;
+        same("prompt part", part_n, part_s, part_b)?;
+        same("prompt dots", dots_n, dots_s, dots_b)?;
+    }
+    println!("spill-test (Muse): PASS");
+    Ok(())
 }

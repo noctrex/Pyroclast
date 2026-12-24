@@ -225,16 +225,17 @@ A picture reader (`mmproj-*.gguf`) beside the file is found by itself.
 
 ## Streamed KV for contexts larger than VRAM
 
-`--kv-spill GIB` moves old KV blocks out of VRAM into page-locked RAM and `--kv-window N` sets how many 4,096-position blocks stay resident. Both default off and are rejected by Muse Glimmer, which keeps its whole context on the card. NemoChonk streams `f16` blocks only; Qwen4 streams every `--kv` format.
+`--kv-spill GIB` moves old KV blocks out of VRAM into page-locked RAM and `--kv-window N` sets how many 4,096-position blocks stay resident. Both default off. NemoChonk and Muse Glimmer stream `f16` blocks only; Qwen4 streams every `--kv` format. For Muse Glimmer only the 13 blocks that look at the whole chat are streamed; the other 39 keep their 2,048-token sliding window in VRAM.
 
 | Model and KV | Full block | Finished indexer stack, stays in VRAM | K/V block, window or spill |
 | --- | ---: | ---: | ---: |
 | NemoChonk f16 | 40 MiB | 8 MiB | 32 MiB |
+| Muse Glimmer f16 | 52 MiB | 0 | 52 MiB |
 | Qwen4 f16 | 92.5 MiB | 2.5 MiB | 90 MiB |
 | Qwen4 int8 | 53.75 MiB | 2.5 MiB | 51.25 MiB |
 | Qwen4 nvfp4 or q4_0 | 35 MiB | 2.5 MiB | 32.5 MiB |
 
-Spilled K/V bytes stay bit-for-bit the same as resident KV bytes; only `--kv` changes precision, as documented above. During prompt reading, the spilled K/V rows of each attention layer are copied into two VRAM staging buffers ahead of time, double-buffered layer by layer, so attention over spilled history reads at close to resident speed; writing still reads spilled blocks directly over PCIe. The streamed layout has its own kernels; existing kernels still serve non-streamed runs unchanged.
+Spilled K/V bytes stay bit-for-bit the same as resident KV bytes; only `--kv` changes precision, as documented above. During prompt reading, the spilled K/V rows of each attention layer are copied into two VRAM staging buffers ahead of time, double-buffered layer by layer, so attention over spilled history reads at close to resident speed; Muse Glimmer also stages each spilled layer during writing. NemoChonk and Qwen4 writing reads spilled blocks directly over PCIe. On Muse Glimmer INT4 at 262K tokens, writing is 128.2 tok/s with an 8-block window and 199.9 tok/s with the automatic 64-block window, against 197.5 without spill, while reading stays close to resident speed ([measurements](bench-results/2026-12-23-muse-kv-spill/README.md)). The streamed layout has its own kernels; existing kernels still serve non-streamed runs unchanged.
 
 ## Muse Glimmer 1.5 30B
 

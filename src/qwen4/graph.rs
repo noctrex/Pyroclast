@@ -70,6 +70,7 @@ fn touch(m: &Model, e: usize, p: usize, j: usize) {
 const WARM: usize = if NEXT { 8 } else { 0 }; // of them come into the processor's caches ahead of time, at most
 /// What an expert from RAM costs the processor while writing, as a share of what `time_cpu` finds: more than half of them are in its caches by then.
 const WARMED: f32 = if NEXT { 0.43 } else { 1.0 };
+const TURNS: bool = false; // the threads calculate one expert after the other
 /// Behind the table of experts: for every layer how much its router's values usually differ from the guess, the guessed values of two
 /// layers in turns.
 const FORESEEN: usize = if NEXT { MOE * EXPERTS * 4 + 2 * VT * EXPERTS * 4 } else { 0 };

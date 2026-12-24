@@ -25,8 +25,8 @@ pub fn known(ty: u32) -> bool { block(ty) != 0 }
 /// fit into the first-level cache.
 #[repr(C, align(64))]
 /// For AVX-512, which takes the entries apart in its registers: `code2` has 2 bits for each of an entry's 8 sizes, which one of `size2` it is,
-/// `code1` 4 bits for each of IQ1_M's, which one of `size1`.
-struct Tables { two: [[f32; 8]; 768], one: [u64; 4096], code2: [u16; 768], code1: [u32; 4096], size2: [f32; 16], size1: [f32; 16] }
+/// `code1` 4 bits for each of IQ1_M's, which one of `size1`. `bytes2`: the 4 sizes and the same below zero, 64 too large, over and over.
+struct Tables { two: [[f32; 8]; 768], one: [u64; 4096], code2: [u16; 768], code1: [u32; 4096], size2: [f32; 16], size1: [f32; 16], bytes2: [u8; 64] }
 const ONE_AT: usize = 1792; // where IQ1_M's entries begin in iq::Grids
 fn tables() -> &'static Tables {
     static T: OnceLock<Box<Tables>> = OnceLock::new();
@@ -35,12 +35,13 @@ fn tables() -> &'static Tables {
         // the different numbers that entries consist of: few
         let few = |of: &[u64]| { let mut v: Vec<i8> = of.iter().flat_map(|e| e.to_le_bytes()).map(|b| b as i8).collect(); v.sort(); v.dedup(); v };
         let (s2, s1) = (few(&g[..768]), few(&g[ONE_AT..ONE_AT + 4096]));
-        assert!(s2.len() <= 4 && s1.len() <= 16);
+        assert!(s2.len() <= 4 && s1.len() <= 16 && s2.iter().all(|v| v.abs() < 64));
         let code = |e: u64, s: &[i8], bits: usize| (0..8).map(|i| (s.iter().position(|&v| v == (e >> (8 * i)) as i8).unwrap() as u32) << (bits * i)).sum::<u32>();
         Box::new(Tables {
             two: std::array::from_fn(|e| std::array::from_fn(|i| (g[e] >> (8 * i)) as u8 as f32)), one: std::array::from_fn(|e| g[ONE_AT + e]),
             code2: std::array::from_fn(|e| code(g[e], &s2, 2) as u16), code1: std::array::from_fn(|e| code(g[ONE_AT + e], &s1, 4)),
             size2: std::array::from_fn(|i| s2.get(i % 4).map_or(0.0, |&v| v as f32)), size1: std::array::from_fn(|i| s1.get(i).map_or(0.0, |&v| v as f32)),
+            bytes2: std::array::from_fn(|i| { let v = s2.get(i % 4).map_or(0, |&v| v as i32); (64 + if i & 4 > 0 { -v } else { v }) as u8 }),
         })
     })
 }
@@ -258,6 +259,121 @@ mod w512 {
             }
         }
     }
+    #[cfg(test)] #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,f16c")]
+    pub unsafe fn few_one<const TY: u32>(m: *const u8, kb: usize, r0: usize, r1: usize, x: *const f32, y: *mut f32) { few::<TY, 1>(m, kb, r0, r1, &[x], &[y]) }
+    #[cfg(test)] #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,f16c,avx512vbmi,avx512vnni")]
+    pub unsafe fn dense_one<const TY: u32>(m: *const u8, kb: usize, r0: usize, r1: usize, x: *const f32, y: *mut f32) { dense::<TY, 1>(m, kb, r0, r1, &[x], &[y]) }
+    /// The vector x as `dense` wants it. Of every 256 numbers: whole numbers of up to 30 bits, in units of a power of two that fits the
+    /// largest of them, as four digits from -128 to 127 in base 256. A register has one digit of four numbers for each of the 16 scales of a
+    /// block. Then what the sums of digits begin with, because the weights are 64 too large there, and the unit.
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,avx512vnni")]
+    pub unsafe fn digits(x: *const f32, kb: usize, to: *mut f32) {
+        #[repr(align(64))] struct Bytes([[[[i8; 16]; 16]; 4]; LONGEST]);
+        let mut d = std::mem::MaybeUninit::<Bytes>::uninit();
+        let d = &raw mut (*d.as_mut_ptr()).0 as *mut __m128i;
+        let mut unit = [0f32; LONGEST];
+        for b in 0..kb {
+            let r = |i: usize| _mm512_loadu_ps(x.add(b * 256 + i * 16));
+            let (mut top, mut odd) = (_mm512_setzero_ps(), 0);
+            for i in 0..16 { top = _mm512_max_ps(top, _mm512_abs_ps(r(i))); odd |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r(i), r(i)); }
+            let top = _mm512_reduce_max_ps(top);
+            // 2^e times the largest lies between 2^29 and 2^30: an f32 has 24 bits, so nothing is lost of numbers down to a 64th of it
+            let e = (29 - ((top.to_bits() >> 23) as i32 - 127)).clamp(-126, 120);
+            let two = |e: i32| f32::from_bits(((e + 127) as u32) << 23);
+            unit[b] = if odd != 0 || !top.is_finite() { f32::NAN } else { two(-e) };
+            let by = _mm512_set1_ps(two(e));
+            let half = _mm512_set1_epi32(128);
+            for i in 0..16 {
+                let v = _mm512_cvtps_epi32(_mm512_mul_ps(r(i), by));
+                let v1 = _mm512_srai_epi32::<8>(_mm512_add_epi32(v, half));
+                let v2 = _mm512_srai_epi32::<8>(_mm512_add_epi32(v1, half));
+                let v3 = _mm512_srai_epi32::<8>(_mm512_add_epi32(v2, half));
+                // the lowest byte of each, read as a signed one, is the digit
+                _mm_store_si128(d.add((b * 4) * 16 + i), _mm512_cvtepi32_epi8(v));
+                _mm_store_si128(d.add((b * 4 + 1) * 16 + i), _mm512_cvtepi32_epi8(v1));
+                _mm_store_si128(d.add((b * 4 + 2) * 16 + i), _mm512_cvtepi32_epi8(v2));
+                _mm_store_si128(d.add((b * 4 + 3) * 16 + i), _mm512_cvtepi32_epi8(v3));
+            }
+        }
+        let order = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        for b in 0..kb {
+            let to = to.add(b * DIGITS);
+            for k in 0..4 {
+                let r = |i: usize| _mm512_load_si512(d.add((b * 4 + k) * 16 + i * 4) as _);
+                let (p, q, s, t) = (r(0), r(1), r(2), r(3));
+                let (l, h, m, n) = (_mm512_unpacklo_epi32(p, q), _mm512_unpackhi_epi32(p, q), _mm512_unpacklo_epi32(s, t), _mm512_unpackhi_epi32(s, t));
+                let mut sum = _mm512_setzero_si512();
+                for (j, v) in [_mm512_unpacklo_epi64(l, m), _mm512_unpackhi_epi64(l, m), _mm512_unpacklo_epi64(h, n), _mm512_unpackhi_epi64(h, n)].into_iter().enumerate() {
+                    let v = _mm512_permutexvar_epi32(order, v);
+                    sum = _mm512_dpbusd_epi32(sum, _mm512_set1_epi8(OVER), v);
+                    _mm512_store_si512(to.add((j * 4 + k) * 16) as _, v);
+                }
+                _mm512_store_si512(to.add((16 + k) * 16) as _, _mm512_sub_epi32(_mm512_setzero_si512(), sum));
+            }
+            _mm512_store_ps(to.add(20 * 16), _mm512_set1_ps(unit[b]));
+        }
+    }
+    /// Numbers of 4 bytes that `digits` makes of 256.
+    pub const DIGITS: usize = 21 * 16;
+    /// What is added to a weight's size and sign to make it a byte without a sign.
+    const OVER: i8 = 64;
+    /// Which bits of every 64 go to its bytes: codes of 2 bits, signs (to the third bit).
+    #[repr(align(64))] struct Spread([[u8; 64]; 8]);
+    static SPREAD: Spread = {
+        let mut s = [[0u8; 64]; 8];
+        let mut r = 0;
+        while r < 4 {
+            let mut i = 0;
+            while i < 64 {
+                let (w, b) = (i % 8 / 4 * 32, i % 4);
+                s[r][i] = (w + 8 * r + 2 * b) as u8;
+                s[4 + r][i] = ((w + 4 * r + b + 62) % 64) as u8;
+                i += 1;
+            }
+            r += 1;
+        }
+        Spread(s)
+    };
+    /// What `few` does with IQ2_XXS and IQ2_XS, with vectors that went through `digits`. 64 weights share a register, and 16 of them that have
+    /// the same scale are summed as whole numbers, digit by digit, without any rounding. With any T the bits are the same.
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,f16c,avx512vbmi,avx512vnni")]
+    pub unsafe fn dense<const TY: u32, const T: usize>(m: *const u8, kb: usize, r0: usize, r1: usize, x: &[*const f32; T], out: &[*mut f32; T]) {
+        macro_rules! all { ($f:ident: $($j:literal)*) => { $( $f!($j); )* } }
+        let t = tables();
+        let mut p = m.add(r0 * kb * block(TY));
+        let bytes = _mm512_load_si512(t.bytes2.as_ptr() as _);
+        let (three, high) = (_mm512_set1_epi8(3), _mm512_set1_ps(65536.0));
+        let spread = |i: usize, v: __m512i| _mm512_multishift_epi64_epi8(_mm512_load_si512(SPREAD.0.as_ptr().add(i) as _), v);
+        let mut sum = [_mm512_setzero_ps(); T];
+        let (mut b, mut r) = (0, 0);
+        let n = (r1 - r0) * kb;
+        // one block, whose weights are in w and whose scales are in s
+        macro_rules! meet { ($w:ident, $s:expr) => {
+            for i in 0..T {
+                let x = x[i].add(b * DIGITS);
+                let d = |i: usize| _mm512_load_si512(x.add(i * 16) as _);
+                let mut a = [d(16), d(17), d(18), d(19)];
+                macro_rules! four { ($q:literal) => { a[0] = _mm512_dpbusd_epi32(a[0], $w[$q], d($q * 4)); a[1] = _mm512_dpbusd_epi32(a[1], $w[$q], d($q * 4 + 1)); a[2] = _mm512_dpbusd_epi32(a[2], $w[$q], d($q * 4 + 2)); a[3] = _mm512_dpbusd_epi32(a[3], $w[$q], d($q * 4 + 3)); } }
+                all!(four: 0 1 2 3);
+                let two = |h, l| _mm512_cvtepi32_ps(_mm512_add_epi32(_mm512_slli_epi32::<8>(h), l));
+                let v = _mm512_fmadd_ps(two(a[3], a[2]), high, two(a[1], a[0]));
+                sum[i] = _mm512_fmadd_ps(v, _mm512_mul_ps($s, _mm512_load_ps(x.add(20 * 16))), sum[i]);
+            }
+            b += 1;
+            if b == kb { for i in 0..T { *out[i].add(r) = _mm512_reduce_add_ps(sum[i]); sum[i] = _mm512_setzero_ps(); } (b, r) = (0, r + 1); }
+        } }
+        for _ in 0..n {
+            _mm_prefetch::<_MM_HINT_T0>(p.add(AHEAD) as _);
+            _mm_prefetch::<_MM_HINT_T0>(p.add(AHEAD + 64) as _);
+            let (code, sgn, s) = parts::<TY>(p, t);
+            p = p.add(block(TY));
+            let sgn = _mm512_cvtepu16_epi32(sgn);
+            // two bits say which size, the third which sign; the table does not mind the others
+            let one = |r: usize| _mm512_permutexvar_epi8(_mm512_ternarylogic_epi32::<0xE4>(spread(r, code), spread(4 + r, sgn), three), bytes);
+            let w = [one(0), one(1), one(2), one(3)];
+            meet!(w, s);
+        }
+    }
     #[inline]
     #[target_feature(enable = "avx512f")]
     unsafe fn double(v: __m512i) -> __m512i { let mut v = v; std::arch::asm!("vpaddd {0}, {0}, {0}", inout(zmm_reg) v, options(pure, nomem, nostack, preserves_flags)); v }
@@ -450,6 +566,8 @@ mod w256 {
 macro_rules! by_type { ($ty:expr, $m:ident :: $f:ident ( $($a:expr),* )) => { match $ty { IQ1_M => $m::$f::<IQ1_M>($($a),*), IQ2_XXS => $m::$f::<IQ2_XXS>($($a),*), IQ2_XS => $m::$f::<IQ2_XS>($($a),*), _ => unreachable!("type {} is not read here", $ty) } } }
 /// Tokens up to which `rows` is the faster way.
 pub const FEW: usize = 6;
+/// Whether the processor has what `dense` needs: Zen 4 and later, Ice Lake and later.
+pub fn bytewise(ty: u32) -> bool { static B: OnceLock<bool> = OnceLock::new(); *B.get_or_init(|| is_x86_feature_detected!("avx512vbmi") && is_x86_feature_detected!("avx512vnni")) && ty != IQ1_M }
 /// Rows `r0..r1` of matrices of type `ty` with `k` columns, times each x: `m` lists them with a place for each result, which begins with
 /// row r0. The bits do not depend on how many tokens there are, up to FEW of them.
 pub unsafe fn rows(ty: u32, m: &[(*const u8, &[*mut f32])], k: usize, r0: usize, r1: usize, x: &[*const f32]) {
@@ -458,12 +576,15 @@ pub unsafe fn rows(ty: u32, m: &[(*const u8, &[*mut f32])], k: usize, r0: usize,
     thread_local! { static X: std::cell::RefCell<Vec<__m512>> = const { std::cell::RefCell::new(vec![]) }; }
     X.with(|v| {
         let v = &mut *v.borrow_mut();
-        if v.len() < x.len() * k / 16 { v.resize(x.len() * k / 16, std::mem::zeroed()); }
+        let dense = bytewise(ty);
+        let len = if dense { k / 256 * w512::DIGITS } else { k };
+        if v.len() < x.len() * len / 16 { v.resize(x.len() * len / 16, std::mem::zeroed()); }
         let to = v.as_mut_ptr() as *mut f32;
-        for (i, &x) in x.iter().enumerate() { w512::turn(x, k / 256, to.add(i * k)); }
+        for (i, &x) in x.iter().enumerate() { if dense { w512::digits(x, k / 256, to.add(i * len)); } else { w512::turn(x, k / 256, to.add(i * len)); } }
         for (m, y) in m {
-            macro_rules! tokens { ($($n:literal)*) => { match x.len() { $($n => { let (x, y): ([*const f32; $n], [*mut f32; $n]) = (std::array::from_fn(|i| to.add(i * k) as _), std::array::from_fn(|i| y[i]));
-                match ty { IQ1_M => w512::few::<IQ1_M, $n>(*m, k / 256, r0, r1, &x, &y), IQ2_XXS => w512::few::<IQ2_XXS, $n>(*m, k / 256, r0, r1, &x, &y), IQ2_XS => w512::few::<IQ2_XS, $n>(*m, k / 256, r0, r1, &x, &y), _ => unreachable!("type {ty} is not read here") } })* _ => unreachable!() } } }
+            macro_rules! tokens { ($($n:literal)*) => { match x.len() { $($n => { let (x, y): ([*const f32; $n], [*mut f32; $n]) = (std::array::from_fn(|i| to.add(i * len) as _), std::array::from_fn(|i| y[i]));
+                if dense { match ty { IQ2_XXS => w512::dense::<IQ2_XXS, $n>(*m, k / 256, r0, r1, &x, &y), IQ2_XS => w512::dense::<IQ2_XS, $n>(*m, k / 256, r0, r1, &x, &y), _ => unreachable!("type {ty} is not read here") } }
+                else { match ty { IQ1_M => w512::few::<IQ1_M, $n>(*m, k / 256, r0, r1, &x, &y), IQ2_XXS => w512::few::<IQ2_XXS, $n>(*m, k / 256, r0, r1, &x, &y), IQ2_XS => w512::few::<IQ2_XS, $n>(*m, k / 256, r0, r1, &x, &y), _ => unreachable!("type {ty} is not read here") } } })* _ => unreachable!() } } }
             tokens!(1 2 3 4 5 6);
         }
     })
@@ -510,6 +631,33 @@ pub mod tests {
                 assert!(got.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits()), "type {ty}: one vector and many differ");
             }
         } }
+    }
+    /// Errors against f64, relative to the size of the exact sums, of the byte-wise code and of the one before: `accuracy -- --nocapture`.
+    #[test] fn accuracy() {
+        if !wide() || !bytewise(IQ2_XS) { return; }
+        let (mut news, mut olds) = (0.0, 0.0);
+        let mut next = dice(17);
+        let mut even = || (next() % 2000001) as f64 / 1e6 - 1.0;
+        for ty in [IQ2_XXS, IQ2_XS] { for (name, power) in [("even", 1), ("a few large ones", 9), ("many tiny ones", 25)] {
+            let (n, k, kb) = (2304, 5120, 20);
+            let m = made_up(ty, n, kb, &mut dice(power as u32));
+            let x: Vec<f32> = (0..k).map(|_| (even().powi(power) * 7.3) as f32).collect();
+            let want: Vec<f64> = (0..n).map(|r| m[r * kb * block(ty)..(r + 1) * kb * block(ty)].chunks_exact(block(ty)).flat_map(|b| plain(ty, b)).zip(&x).map(|(w, x)| w * *x as f64).sum()).collect();
+            let size = (want.iter().map(|w| w * w).sum::<f64>() / n as f64).sqrt();
+            let off = |old: bool| {
+                let mut y = vec![0f32; n];
+                unsafe {
+                    let mut to = vec![std::mem::zeroed::<__m512>(); kb * w512::DIGITS / 16];
+                    let (to, y) = (to.as_mut_ptr() as *mut f32, y.as_mut_ptr());
+                    if old { w512::turn(x.as_ptr(), kb, to); by_type!(ty, w512::few_one(m.as_ptr(), kb, 0, n, to, y)); } else { w512::digits(x.as_ptr(), kb, to); if ty == IQ2_XS { w512::dense_one::<IQ2_XS>(m.as_ptr(), kb, 0, n, to, y) } else { w512::dense_one::<IQ2_XXS>(m.as_ptr(), kb, 0, n, to, y) } }
+                }
+                ((0..n).map(|r| (y[r] as f64 - want[r]).powi(2)).sum::<f64>() / n as f64).sqrt() / size
+            };
+            let (new, old) = (off(false), off(true));
+            println!("type {ty}, {name}: off by {new:.2e}, before {old:.2e}");
+            (news, olds) = (news + new, olds + old);
+        } }
+        assert!(news < olds, "less exact than before");
     }
     /// What one core can do with weights from its own cache: `cargo test --release deepseek::raw::tests::speed -- --ignored --nocapture`.
     #[test] #[ignore] fn speed() {

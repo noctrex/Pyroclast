@@ -340,12 +340,12 @@ hf download ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF --include "*IQ2_XX
 | **License** | MIT |
 
 - **Only tried on one PC:** RX 7900 XTX, 96 GB of RAM and a WD_BLACK SN850X. About 10,200 of the 15,360 experts are in memory there. With less RAM or a slower drive it is slower, or does not start.
-- **Exactness:** over 300 tokens the distance from a double-precision calculation of the same file (mean KL divergence) is 0.0078 when writing and 0.0087 when reading.
+- **Exactness:** over 300 tokens the distance from a double-precision calculation of the same file (mean KL divergence) is 0.0073 when writing and 0.0087 when reading.
 - **It is slower than the other models,** because the processor calculates many of its experts and some have to come from the SSD first.
 - Nothing is ever written to the drive.
 - Two bits per number is little. GSQ-RCO spreads them so that it hurts least, but the original model is better.
 
-[Numbers and checks](bench-results/v0.5.7/README.md)
+Numbers and checks: [0.5.9](bench-results/v0.5.9/README.md) · [0.5.7](bench-results/v0.5.7/README.md)
 
 ## Pictures
 

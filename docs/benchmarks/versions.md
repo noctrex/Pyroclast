@@ -11,7 +11,8 @@
 
 | Version | In short | Speed on this PC |
 | --- | --- | --- |
-| **0.5.8** | [the next layer's experts are read early](../bench-results/v0.5.8/README.md) | writes Qwen3.8-Flash-Next 12% faster, reads it 2 to 8% faster |
+| **0.5.9** | [better guesses and fewer instructions for DeepSeek](../bench-results/v0.5.9/README.md) | writes DeepSeek V4.1 Flash 5% faster |
+| 0.5.8 | [the next layer's experts are read early](../bench-results/v0.5.8/README.md) | writes Qwen3.8-Flash-Next 12% faster, reads it 2 to 8% faster |
 | 0.5.7 | [Qwen3.8-Flash-Next](../MODELS.md#qwen38-flash-next) and [DeepSeek V4.1 Flash](../MODELS.md#deepseek-v41-flash); longer chats | the same for the older models |
 | 0.5.5 | [the processor sees new words at once](../bench-results/v0.5.5/README.md) | writes 2 to 6% faster (NemoChonk and Qwen4) |
 | 0.5.4 | [repeated code is written faster](../bench-results/2026-12-23-copies/README.md) | coding answers 8 to 20% faster, the rest the same |
@@ -38,8 +39,8 @@ for the models that were there before, so they were not measured. 0.5.3 runs the
 [as fast as 0.5.3](../bench-results/v0.5.4/README.md#as-fast-as-before) in both, and the code that reads prompts on the graphics card has stayed the same, instruction for instruction.
 What 0.5.4 does faster, repeating code, is no part of BetterBench: see [Copying code](../bench-results/2026-12-23-copies/README.md).
 
-0.5.5 was not run with Muse Glimmer, because nothing changes for it. 0.5.7 was run with its two new models only, and 0.5.8 with
-Qwen3.8-Flash-Next only: the older ones run the same code on the graphics card as in 0.5.5 and write the same texts.
+0.5.5 was not run with Muse Glimmer, because nothing changes for it. 0.5.7 was run with its two new models only, 0.5.8 with
+Qwen3.8-Flash-Next only, and 0.5.9 with DeepSeek only: the older ones run the same code on the graphics card as in 0.5.5 and write the same texts.
 
 <!-- versions: filled in by tools/readme_art.py -->
 
@@ -119,7 +120,8 @@ BetterBench was not run with 0.5.3: writing, reading and first token are those o
 
 | Version | Writes | Reads 2K | Reads 8K | Reads 16K | Reads 32K | First token |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **0.5.7** | 45.2 | 620 | 1,318 | 1,690 | 1,861 | 868 ms |
+| **0.5.9** | 47.5 | 639 | 1,342 | 1,715 | 1,878 | 863 ms |
+| 0.5.7 | 45.2 | 620 | 1,318 | 1,690 | 1,861 | 868 ms |
 
 **Qwen4 35B-A3B Unbound**
 

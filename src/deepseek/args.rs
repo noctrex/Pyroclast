@@ -21,7 +21,7 @@ args! {
     ScoreArgs { end: Ptr, q: Ptr, blocks: Ptr, score: Ptr, src: i32, n0: i32, div: i32, stride: i32 }
     AttnArgs { q: Ptr, win: Ptr, end: Ptr, list: Ptr, blocks: Ptr, sink: Ptr, turns: Ptr, o: Ptr, src: i32, pos: i32, n0: i32, div: i32, stride: i32, ring: i32 }
     RouteArgs { logits: Ptr, bias: Ptr, x: Ptr, table: Ptr, route: Ptr, mail: Ptr, seq: u32, batch: u32 }
-    LookArgs { logits: Ptr, bias: Ptr, mail: Ptr, seq: u32, pad: u32 }
+    LookArgs { logits: Ptr, was: Ptr, diff: Ptr, now: Ptr, next: Ptr, bias: Ptr, mail: Ptr, seq: u32, rate: f32 }
     FfnArgs { arena: Ptr, route: Ptr, x: Ptr, y: Ptr, w: Ptr, mid: Ptr, u: Ptr, slot: i64, kind: i32, t: i32 }
     PMulArgs { w: Ptr, x: Ptr, y: Ptr, t: i32, k: i32, n: i32, stride: i32, rows: i32, pad: i32 }
     PRouteArgs { logits: Ptr, bias: Ptr, ids: Ptr, wts: Ptr }

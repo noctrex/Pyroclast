@@ -16,6 +16,7 @@ const MAIL: usize = 4096; // bytes per mail
 const LOGITS: usize = VOCAB; // floats per row of logits
 const IMG: u32 = crate::tok::IMG;
 const AHEAD_TOKENS: usize = usize::MAX; // no experts are fetched ahead: too many are missing per layer, it made nothing faster
+const TURNS: bool = false; // the threads calculate one expert after the other
 const FORESEEN: usize = 0;
 const WARM: usize = 0;
 const WARMED: f32 = 1.0;

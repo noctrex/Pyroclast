@@ -79,6 +79,9 @@ struct Cache {
     lone: std::ops::Range<usize>,
 }
 const PRIOR: f32 = 0.15;
+/// Which expert of `n`, and which of its `parts` parts, is job `j` of the processor's threads? Even jobs are even parts: each of two caches
+/// keeps its half. In turns, neighbouring jobs belong to different experts.
+fn part_of(j: usize, n: usize, parts: usize) -> (usize, usize) { if TURNS && parts % 2 == 0 { (j / 2 % n, j / 2 / n * 2 + j % 2) } else { (j / parts, j % parts) } }
 /// How far above the line a guessed expert of the next layer has to lie to be read from the SSD ahead of time.
 const ABOVE: f32 = 0.3;
 /// The same for the processor's caches: also those just below the line. RAM costs nothing while nobody else reads it.
@@ -1507,16 +1510,18 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) - 
                             let i = taken[mine].0.fetch_add(1, Relaxed) as usize * 2 + mine;
                             j = if i < n { i } else { taken[mine ^ 1].0.fetch_add(1, Relaxed) as usize * 2 + (mine ^ 1) };
                         }                        if j < nu * per {
-                            let (o, q) = (&of[j / per], j % per);
+                            let (u, q) = part_of(j, nu, per);
+                            let o = &of[u];
                             let (mut x, mut y) = ([std::ptr::null(); VT], [std::ptr::null_mut(); VT]);
                             for (i, &e) in o.1[..o.2].iter().enumerate() { (x[i], y[i]) = (lat[cold[e].2].as_ptr(), (ip as *mut f32).add(e * XM)); }
                             maths::first(m.weights(o.0), &x[..o.2], q * XM / per, (q + 1) * XM / per, &y[..o.2]);
-                            did[j / per].0.fetch_add(1, Release);
+                            did[u].0.fetch_add(1, Release);
                             return;
                         }
                         let j = j - nu * per;
-                        while did[j / pieces].0.load(Acquire) < per as u32 { std::hint::spin_loop(); }
-                        let (o, q) = (&of[j / pieces], j % pieces);
+                        let (u, q) = part_of(j, nu, pieces);
+                        while did[u].0.load(Acquire) < per as u32 { std::hint::spin_loop(); }
+                        let o = &of[u];
                         let (mut x, mut y) = ([std::ptr::null(); VT], [std::ptr::null_mut(); VT]);
                         for (i, &e) in o.1[..o.2].iter().enumerate() { (x[i], y[i]) = ((ip as *const f32).add(e * XM), (pp as *mut f32).add(e * XO)); }
                         maths::second(m.weights(o.0), &x[..o.2], q, &y[..o.2]);
@@ -2487,6 +2492,13 @@ impl Lookup {
 mod tests {
     use super::*;
     fn lists(r: &Repeats) -> Vec<[u32; 2]> { let mut v = vec![[0; 2]; 100]; let n = r.list(&mut v); v.truncate(n); v.sort(); v }
+    #[test] fn every_part_is_calculated_once() {
+        for n in 1..=12 { for parts in [maths::PARTS, maths::PIECES] {
+            let mut seen = vec![0; n * parts];
+            for j in 0..n * parts { let (u, q) = part_of(j, n, parts); assert!(u < n && q < parts); if parts % 2 == 0 { assert_eq!(q % 2, j % 2); } seen[u * parts + q] += 1; }
+            assert!(seen.iter().all(|&x| x == 1), "{n} experts in {parts} parts");
+        } }
+    }
     #[test] fn copies_from_prepared_text() {
         let mut l = Lookup::default();
         l.sources(vec![vec![5, 6, 7, 8, 9, 10], vec![20, 21, 22, 23]]);

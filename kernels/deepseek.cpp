@@ -847,22 +847,28 @@ KERNEL WG(32) void d_route(RouteArgs a) {
     if (lane == 0) host_store(&mail->seq, a.seq);
 }
 
-// A guess at the experts of the next layer, whose gate has seen this layer's input: the best ten, and how far each lies above the
-// line between the sixth and the seventh, in standard deviations. Only for what is fetched early; nothing is calculated with it.
+// A guess at the experts of the next layer, whose gate has seen the streams as they are before this layer's experts: the best ten, and how
+// far each lies above the line between the sixth and the seventh, in standard deviations. Only for what is read early: it must never
+// decide who calculates, because the running average depends on what came before and GPU and CPU round differently.
 #define LOOK 10
 #define HINT 20992
 struct Hint { volatile u32 seq; u32 ids[LOOK]; f32 above[LOOK]; };
 static_assert(sizeof(Mail) <= HINT && HINT + sizeof(Hint) <= MAIL);
-struct LookArgs { const f32* logits; const f32* bias; u8* mail; u32 seq, pad; };
+// `logits`: this layer's, `was`: what the guess before took them for, `diff`: the usual difference, a running average. `now` and `next` are
+// the same for the layer to come, `bias` is what its gate adds.
+struct LookArgs { const f32* logits; const f32* was; f32* diff; const f32* now; const f32* next; const f32* bias; u8* mail; u32 seq; f32 rate; };
 KERNEL WG(32) void d_look(LookArgs a) {
     constexpr int N = EXPERTS / 32;
     const int lane = tid(), t = gid();
-    const f32* logits = a.logits + t * EXPERTS;
+    const f32* now = a.now + t * EXPERTS;
     Hint* hint = (Hint*)(a.mail + t * MAIL + HINT);
     f32 key[N], sum = 0, sq = 0, best[LOOK];
     u32 ids[LOOK];
 #pragma unroll
-    for (int j = 0; j < N; ++j) { key[j] = __builtin_sqrtf(softplus(logits[lane + j * 32])) + a.bias[lane + j * 32]; sum += key[j]; sq += key[j] * key[j]; }
+    for (int j = 0; j < N; ++j) { key[j] = __builtin_sqrtf(softplus(now[lane + j * 32] + a.next[lane + j * 32])) + a.bias[lane + j * 32]; sum += key[j]; sq += key[j] * key[j]; }
+    if (t == 0 && a.was)
+#pragma unroll
+        for (int j = 0; j < N; ++j) { const int e = lane + j * 32; a.diff[e] += a.rate * (a.logits[e] - a.was[e] - a.diff[e]); }
     const f32 mean = lane_sum<32>(sum) / EXPERTS, var = lane_sum<32>(sq) / EXPERTS - mean * mean;
 #pragma unroll 1
     for (int k = 0; k < LOOK; ++k) {

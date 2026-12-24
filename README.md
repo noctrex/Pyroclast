@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="docs/img/hero.svg" width="880" alt="Pyroclast: large AI models on one Radeon graphics card. Measured on an RX 7900 XTX. NemoChonk Nano 95B: writes 196 and reads up to 5,295 tokens per second, first token after 169 ms; Qwen4 35B-A3B: writes 298 and reads up to 7,126 tokens per second, first token after 136 ms; Muse Glimmer 1.5 30B: writes 171 and reads up to 1,500 tokens per second, first token after 162 ms; Qwen3.8-Flash-Next: writes 90 and reads up to 3,260 tokens per second, first token after 496 ms; DeepSeek V4.1 Flash in 2 bits: writes 45 and reads up to 1,861 tokens per second, first token after 868 ms">
+  <img src="docs/img/hero.svg" width="880" alt="Pyroclast: large AI models on one Radeon graphics card. Measured on an RX 7900 XTX. NemoChonk Nano 95B: writes 196 and reads up to 5,295 tokens per second, first token after 169 ms; Qwen4 35B-A3B: writes 298 and reads up to 7,126 tokens per second, first token after 136 ms; Muse Glimmer 1.5 30B: writes 171 and reads up to 1,500 tokens per second, first token after 162 ms; Qwen3.8-Flash-Next: writes 90 and reads up to 3,260 tokens per second, first token after 496 ms; DeepSeek V4.1 Flash in 2 bits: writes 47 and reads up to 1,878 tokens per second, first token after 863 ms">
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.5.8-257de0" alt="Version 0.5.8"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.5.9-257de0" alt="Version 0.5.9"></a>
   <a href="docs/HARDWARE.md"><img src="https://img.shields.io/badge/GPU-RDNA%203%20%7C%20RDNA%202%20and%204%20(experimental)-ED1C24?logo=amd" alt="GPU: Radeon RDNA 3; RDNA 2 and 4 experimental"></a>
   <a href="docs/HARDWARE.md#ram-and-system"><img src="https://img.shields.io/badge/OS-Windows%2011%20%7C%20Linux-0078D4" alt="Windows 11 and Linux"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-noncommercial-lightgrey" alt="License: noncommercial"></a>
@@ -45,7 +45,7 @@ All of them read pictures, call tools, answer in JSON and think before they answ
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/models-dark.svg">
-  <img src="docs/img/models-light.svg" width="880" alt="Pyroclast against another engine. NemoChonk Nano 95B against Avalon-TP: writes 196 instead of 110 tokens per second, reads 5,013 instead of 1,448. Qwen4 35B-A3B, 4-bit against Avalon: writes 298 instead of 157 tokens per second, reads 6,631 instead of 3,987. Qwen4 35B-A3B, 8-bit against Avalon: writes 203 instead of 122 tokens per second, reads 6,095 instead of 4,068. Qwen4 35B-A3B, 3-bit against Avalon: writes 305 instead of 169 tokens per second, reads 6,691 instead of 5,321. Muse Glimmer 1.5 30B against Avalon: writes 171 instead of 84 tokens per second, reads 1,453 instead of 1,090. Qwen3.8-Flash-Next against Avalon: writes 90 instead of 69 tokens per second, reads 2,716 instead of 2,022. Not compared with another engine: DeepSeek V4.1 Flash, 2-bit, writes 45 and reads 1,372.">
+  <img src="docs/img/models-light.svg" width="880" alt="Pyroclast against another engine. NemoChonk Nano 95B against Avalon-TP: writes 196 instead of 110 tokens per second, reads 5,013 instead of 1,448. Qwen4 35B-A3B, 4-bit against Avalon: writes 298 instead of 157 tokens per second, reads 6,631 instead of 3,987. Qwen4 35B-A3B, 8-bit against Avalon: writes 203 instead of 122 tokens per second, reads 6,095 instead of 4,068. Qwen4 35B-A3B, 3-bit against Avalon: writes 305 instead of 169 tokens per second, reads 6,691 instead of 5,321. Muse Glimmer 1.5 30B against Avalon: writes 171 instead of 84 tokens per second, reads 1,453 instead of 1,090. Qwen3.8-Flash-Next against Avalon: writes 90 instead of 69 tokens per second, reads 2,716 instead of 2,022. Not compared with another engine: DeepSeek V4.1 Flash, 2-bit, writes 47 and reads 1,394.">
 </picture>
 
 Reading speed depends on the length of the prompt, and the lead shrinks with longer ones: with Qwen4 in 8 bits, the two engines are about equal at 32K tokens.

@@ -2,6 +2,15 @@
 
 Speeds are from an RX 7900 XTX with a Ryzen 9 9950X3D. All numbers: [from version to version](docs/benchmarks/versions.md).
 
+## 0.5.9 - 2026-12-24
+
+**Faster**
+- DeepSeek V4.1 Flash writes 5% faster: 47.5 instead of 45.2 tokens per second in BetterBench, and at least as fast in all eight tasks. The graphics card guesses better which experts the next layer
+  will choose, the processor's threads work on all experts of a layer in turns, and processors with AVX-512 VBMI and VNNI (Zen 4 and later) calculate its 2-bit experts with fewer instructions, as
+  exactly as before.
+
+The other models write the same texts as before, or run the same code. [Measurements](docs/bench-results/v0.5.9/README.md).
+
 ## 0.5.8 - 2026-12-24
 
 **Faster**

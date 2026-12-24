@@ -432,7 +432,9 @@ fn mixture(l: &mut Lab) {
                 && (0..H).all(|i| m[21 + i] == x[t * H + i].to_bits())
         });
         l.told(&format!("{name}: the chosen ones and the letter to the CPU"), good, String::new());
-        l.run("d_look", (T, 1), 32, &LookArgs { logits: pl, bias: pb, mail: mail as u64, seq: 43, pad: 0 });
+        let none = l.up(&vec![0f32; EXPERTS]);
+        l.run("d_look", (T, 1), 32, &LookArgs { logits: pl, was: 0, diff: 0, now: pl, next: none, bias: pb, mail: mail as u64, seq: 43, rate: 0.0 });
+        hip::free(none);
         let good = (0..T).all(|t| unsafe {
             let m = std::slice::from_raw_parts(mail.add(t * MAIL + 20992) as *const u32, 21);
             let key: Vec<f64> = (0..EXPERTS).map(|e| (logits[t * EXPERTS + e] as f64).exp().ln_1p().sqrt() + bias[e] as f64).collect();

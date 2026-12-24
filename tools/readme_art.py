@@ -28,7 +28,7 @@ MODELS = {
 # models that were not compared with another engine: only in the tables of the versions page
 ALSO = {"qwen4-unbound": "Qwen4 35B-A3B Unbound", "muse-int4": "Muse Glimmer 30B, INT4"}
 # models without a comparison with another engine on this PC: a page of their own, and a row in the charts without a speedup
-SOLO = {"deepseek": dict(name="DeepSeek V4.1 Flash", title="DeepSeek V4.1 Flash, 2-bit", page="deepseek", banner="DeepSeek V4.1 Flash")}
+SOLO = {"deepseek": dict(name="DeepSeek V4.1 Flash", title="DeepSeek V4.1 Flash, 2-bit", page="deepseek", banner="DeepSeek V4.1 Flash", why="Avalon cannot run it")}
 NEW = max((v for v in VERSIONS if (v / "nemochonk-reading.json").exists()), key=VERSIONS.index)  # the newest that ran with the older models; one that only adds models has no such runs
 number = lambda d: d.name[1:]
 CODING = RESULTS / "2026-12-23-copies"  # MODEL-VERSION.json: six requests of a coding tool (coding.py), for versions that change how fast code is written
@@ -171,7 +171,7 @@ def overview(done):
             y = 118 + r * ROW
             if r: b.o.append(f'<path d="M24 {y - 11.5}H856" stroke="{b.m["line"]}"/>')
             b.text(24, y + 13, (MODELS | SOLO)[m]["name"], 15, weight=600)
-            b.text(24, y + 32, "against " + MODELS[m]["rival"] if m in MODELS else "not compared yet", 12.5, True)
+            b.text(24, y + 32, "against " + MODELS[m]["rival"] if m in MODELS else SOLO[m]["why"], 12.5, True)
         for x, w, title, note, key in ((186, 316, "Writing", "tokens per second, average of 8 tasks", "write"), (540, 316, "Reading", "tokens per second, average of 2K to 32K prompts", "read")):
             b.pairs(x, 76, w, title, note, [d[key] for d in done.values()], max(max(d[key]) for d in done.values()))
         b.text(24, H - 18, "Same PC and same model file for both engines \u00b7 Radeon RX 7900 XTX \u00b7 measured with BetterBench \u00b7 longer is better", 12.5, True)
@@ -498,7 +498,7 @@ quality()
 hero([(m["banner"], f"{done[k]['write'][0]:.0f}", f"{done[k]['peak']:,.0f}", f"{done[k]['first'][0]:.0f}") for k, m in (MODELS | SOLO).items() if m["banner"] and k in done])
 fill("docs/BENCHMARKS.md", "summary", "\n".join(["| Model | Against | Writes | Speedup | Reads up to | Speedup, 2K to 32K prompts | First token |", "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
      + [f"| [{m['title']}](benchmarks/{m['page']}.md) | {m['rival']} | {d['write'][0]:.0f} tok/s | {d['write'][0] / d['write'][1]:.2f}x | {d['peak']:,.0f} tok/s | {d['span']} | {d['first'][0]:.0f} ms, instead of {d['first'][1]:.0f} |" for (k, m), d in ((x, done[x[0]]) for x in MODELS.items())]
-     + [f"| [{m['title']}](benchmarks/{m['page']}.md) | not compared yet | {d['write'][0]:.0f} tok/s | | {d['peak']:,.0f} tok/s | | {d['first'][0]:.0f} ms |" for m, d in ((SOLO[k], done[k]) for k in SOLO if k in done)]))
+     + [f"| [{m['title']}](benchmarks/{m['page']}.md) | {m['why']} | {d['write'][0]:.0f} tok/s | | {d['peak']:,.0f} tok/s | | {d['first'][0]:.0f} ms |" for m, d in ((SOLO[k], done[k]) for k in SOLO if k in done)]))
 if len(VERSIONS) > 1:
     print(progress(NEW, cells))
     fill("docs/benchmarks/versions.md", "versions", version_tables(cells))

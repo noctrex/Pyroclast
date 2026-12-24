@@ -19,10 +19,18 @@ fn lines(m: &Model, e: usize, j: usize) -> [(usize, usize); 2] {
     let of = |n: usize, j: usize, parts: usize| (j * (n / parts), n / parts);
     if j < maths::PARTS { let (a, n) = of(u, j, maths::PARTS); [(a, n), (u + a, n)] } else { let (a, n) = of(d, j - maths::PARTS, maths::PIECES); [(k.down_at() + a, n), (0, 0)] }
 }
-const FORESEEN: usize = 0;
-const WARM: usize = 4; // experts of the next layer that come into the processor's caches ahead of time, at most
+/// Behind the table of experts: for every layer how much its gate's values usually differ from the guess, the guessed values of two
+/// layers in turns.
+const FORESEEN: usize = MOE * EXPERTS * 4 + 2 * VT * EXPERTS * 4;
+const WARM: usize = 8; // experts of the next layer that come into the processor's caches ahead of time, at most
 const WARMED: f32 = 1.0;
 fn touch(m: &Model, e: usize, p: usize, j: usize) { for (a, n) in lines(m, e, j) { for i in (a..a + n).step_by(64) { unsafe { std::ptr::read_volatile((p + i) as *const u8) }; } } }
+/// Bytes per token: numbers for mixing the streams, sums they are made of; all that the guess at the next layer needs.
+const MIX: usize = 24 * 4;
+const SUMS: usize = H / 256 * 32 * 4;
+const EARLY: usize = MIX + SUMS + 2 * H * 4;
+/// The threads calculate all experts of a layer in turns: some come from RAM, others from the caches, and so both are busy.
+const TURNS: bool = true;
 const HINT: usize = 20992; // where in a mail the guess at the next layer's experts is; 0: there is none
 const SSD_CHUNK: usize = 16384; // the longest chunk of a prompt if some experts stay on the SSD
 const MAX_PARTS: usize = 20; // of the staging ring while a prompt is read
@@ -86,6 +94,7 @@ struct Scratch {
     logits: Ptr, mid: Ptr, route: Ptr, y1: Ptr, part: Ptr, lat: Ptr, groups: Ptr, tasks: Ptr, // experts
     win: Ptr, pairs: Ptr, inter: Ptr, score_len: usize, // prompts: the rings, the experts' middle, room for scores
     list: Ptr, hist: Ptr, meta: Ptr, cnt: Ptr, red: Ptr, vocab: Ptr, token: Ptr, // drawing a token
+    early: Ptr, // for the guess at the next layer's experts: how it mixes the streams, sums, its input
     tap: Ptr, // for the guesser: what the last three layers saw of the latest tokens, [token][3][H]
 }
 impl Scratch {
@@ -117,7 +126,7 @@ impl Scratch {
             near: get(c * 6144 * 4), nkv: get(c * 5 * H * 4),
             y: get(c * 2848 * 4), qr: get(c * QR * 4), q: get(c * QS * 4), o: get(c * 64 * HD * 4), oa: get(c * 8192 * 4),
             fq: get(c * FIND_Q), score: get(c * (ctx + 8) * 4), bscore: get(c * (ctx / 8 + 8) * 4), picks: get(c * PICKS * 4), blocks: get(c * 2048 * 4),
-            logits: get(c * EXPERTS * 4), mid: get(c * XM * 4), y1: get(c * KX * XM * 4), part: get(c * KX * H * 4), ..self
+            logits: get(c * EXPERTS * 4), mid: get(c * XM * 4), y1: get(c * KX * XM * 4), part: get(c * KX * H * 4), early: get(EARLY * c), ..self
         }
     }
     fn size(self, c: usize) -> usize { let mut at = 0usize; self.sized(&mut |n| { at += n.next_multiple_of(4096); 0 }, c, 0); at }
@@ -262,11 +271,9 @@ impl Engine {
             s.launch(kt.d_gates[i], ((EXPERTS / 4 + XM / 2) as u32, 1), 160, &GateArgs { gate: blk.gate, w: blk.shared[0].w, x: sc.xa, logits: sc.logits, mid: sc.mid });
             let seq = seq_of(step, b);
             s.launch(k.d_route, (tn, 1), 32, &RouteArgs { logits: sc.logits, bias: blk.bias, x: sc.xa, table: self.table + (b * EXPERTS * 4) as Ptr, route: sc.route, mail: p(self.mails) + (b * VT * MAIL) as Ptr, seq, batch: tn });
-            if let Some(next) = m.blocks.get(b + 1).filter(|_| m.store.on_ssd) {
-                s.launch(kt.d_gates[i], ((EXPERTS / 4) as u32, 1), 160, &GateArgs { gate: next.gate, w: 0, x: sc.xa, logits: sc.logits, mid: 0 });
-                s.launch(k.d_look, (tn, 1), 32, &LookArgs { logits: sc.logits, bias: next.bias, mail: p(self.mails) + (b * VT * MAIL) as Ptr, seq, pad: 0 });
-            }
             self.stamp("router");
+            self.foresee(b, n, seq);
+            self.stamp("look-ahead");
             let f = FfnArgs { arena: self.arena, route: sc.route, x: sc.xa, y: sc.y1, w: blk.shared[1].w, mid: sc.mid, u: sc.u, slot: 4096, kind: blk.kind.number(), t: n as i32 };
             s.launch(k.d_ffn1, (tn * (KX * XM / 2) as u32, 1), 160, &f);
             s.launch(k.d_ffn2, (tn * ((KX + 1) * H / 16) as u32, 1), 288, &FfnArgs { x: sc.y1, y: sc.part, ..f });
@@ -276,6 +283,24 @@ impl Engine {
         }
         let _ = end;
         self.half(how, n, &Half { func: 0, scale: 0, base: 0, norm: m.norm });
+    }
+    /// Which experts will the layer after `b` choose? Its gate looks at the streams as they are now, before `b`'s own experts and the next
+    /// attention, mixed the way that layer mixes them, and what is still to come usually changes is added. Launched right after the letter
+    /// to the processor, when the GPU would soon wait for it anyway.
+    fn foresee(&self, b: usize, n: usize, seq: u32) {
+        let (k, s, sc, m, tn) = (self.k, self.main, &self.sc, &self.m, n as u32);
+        let Some(x) = m.blocks.get(b + 1) else { return };
+        let at = |b: usize| { let at = self.table + (ALL * 4) as Ptr; (at + (b * EXPERTS * 4) as Ptr, at + ((MOE + b % 2 * VT) * EXPERTS * 4) as Ptr) };
+        let ((diff, was), (next, now)) = (at(b), at(b + 1));
+        let (mix, sums, raw) = (sc.early, sc.early + (VT * MIX) as Ptr, sc.early + (VT * (MIX + SUMS)) as Ptr);
+        let xa = raw + (VT * H * 4) as Ptr;
+        let w = WideArgs { st: sc.st, u: 0, mix: sc.mix, func: x.attn.func, x: raw, part: sums, how: 2, t: n as i32 };
+        s.launch(k.d_wide, ((H / 256) as u32, tn), 256, &w);
+        s.launch(k.d_fin, (tn, 1), 256, &FinArgs { part: sums, scale: x.attn.scale, base: x.attn.base, mix, x: raw, norm: x.attn.norm, y: xa });
+        s.launch(k.d_wide, ((H / 256) as u32, tn), 256, &WideArgs { mix, func: 0, ..w });
+        s.launch(k.d_fin, (tn, 1), 256, &FinArgs { part: sums, scale: 0, base: 0, mix, x: raw, norm: x.ffn.norm, y: xa });
+        s.launch(self.kt.d_gates[n - 1], ((EXPERTS / 4) as u32, 1), 160, &GateArgs { gate: x.gate, w: 0, x: xa, logits: now, mid: 0 });
+        s.launch(k.d_look, (tn, 1), 32, &LookArgs { logits: sc.logits, was: if b > 0 { was } else { 0 }, diff, now, next, bias: x.bias, mail: p(self.mails) + (b * VT * MAIL) as Ptr, seq, rate: 0.03 });
     }
     /// Attention of layer `b` for the `n` tokens whose inputs are in sc.xa; the result goes to sc.u.
     fn attention(&self, blk: &Block, b: usize, pos: usize, n: usize, chosen: &mut (Ptr, Ptr)) {

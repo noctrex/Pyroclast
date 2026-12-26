@@ -1,5 +1,5 @@
 // The experts that are not in VRAM: how they lie in memory, and which kernels compute them, those of avx512.rs or of avx2.rs.
-use super::{avx2, avx512};
+use super::{any, avx2, avx512};
 use crate::cpu::wide;
 use std::arch::x86_64::*;
 
@@ -34,8 +34,19 @@ pub const TIMED: (f64, f64) = (38.2, 133.0);
 /// Piece `q` of the second layer: rows q * 128 .. + 128. Reads only the columns whose input is not zero.
 pub unsafe fn layer2(e: *const u8, inter: *const f32, q: usize, out: *mut f32) { if wide() { avx512::layer2(e, inter, q, out) } else { avx2::layer2(e, inter, q, out) } }
 /// The same for the tokens that share an expert while writing, one after the other.
-pub unsafe fn first(e: *const u8, x: &[*const f32], r0: usize, r1: usize, mid: &[*mut f32]) { for (x, m) in x.iter().zip(mid) { layer1(e, *x, r0, r1, *m); } }
-pub unsafe fn second(e: *const u8, mid: &[*const f32], q: usize, out: &[*mut f32]) { for (m, o) in mid.iter().zip(out) { layer2(e, *m, q, *o); } }
+///
+/// These three take what `Model::weights` gives: experts begin on pages, and the lower bits of the address are their kind in any.rs, or 0.
+pub unsafe fn first(e: *const u8, x: &[*const f32], r0: usize, r1: usize, mid: &[*mut f32]) {
+    let (e, kind) = kind_of(e);
+    if kind != 0 { for (x, m) in x.iter().zip(mid) { any::layer1(e, kind, *x, r0, r1, *m); } return; }
+    for (x, m) in x.iter().zip(mid) { layer1(e, *x, r0, r1, *m); }
+}
+fn kind_of(e: *const u8) -> (*const u8, usize) { let k = e as usize & 4095; (e.wrapping_sub(k), k) }
+pub unsafe fn second(e: *const u8, mid: &[*const f32], q: usize, out: &[*mut f32]) {
+    let (e, kind) = kind_of(e);
+    if kind != 0 { for (m, o) in mid.iter().zip(out) { any::layer2(e, kind, *m, q, *o); } return; }
+    for (m, o) in mid.iter().zip(out) { layer2(e, *m, q, *o); }
+}
 /// Brings W2 from the order of the file (rows of blocks: one scale, then 16 bytes for 32 columns) into the one above.
 /// Only the pieces `qs`; `src` begins with the first of them, `dst` is all of W2.
 pub unsafe fn pack2(src: *const u8, dst: *mut u8, qs: std::ops::Range<usize>) {
@@ -67,6 +78,8 @@ pub unsafe fn pack2(src: *const u8, dst: *mut u8, qs: std::ops::Range<usize>) {
 
 /// One whole expert for many tokens. `lat[t]` and `out[t]` are 768 floats each.
 pub unsafe fn expert(e: *const u8, lat: &[*const f32], out: &[*mut f32], tmp: &mut Vec<f32>) {
+    let (e, kind) = kind_of(e);
+    if kind != 0 { return any::expert(e, kind, lat, out, tmp); }
     tmp.resize(lat.len() * I, 0.0);
     let base = tmp.as_mut_ptr();
     let mid: Vec<*mut f32> = (0..lat.len()).map(|t| base.add(t * I)).collect();

@@ -11,7 +11,8 @@
 
 | Version | In short | Speed on this PC |
 | --- | --- | --- |
-| **0.5.12** | [a faster search in very long chats](../bench-results/2026-12-25-nemochonk-deep-search/README.md) and [a faster start](../bench-results/2026-12-25-nemochonk-first-words/README.md) for NemoChonk | writes NemoChonk 5% faster; reads it 23 to 28% faster in chats of more than 284,000 tokens |
+| **0.6.1** | [a page in the browser](../USAGE.md#page-in-the-browser), [several agents at once](../USAGE.md#several-agents-at-once), any finetune of three model families, downloads | [the same with one chat](../bench-results/2026-12-26-page-and-downloads/README.md); six agents get about twice as much in total; Muse Glimmer [on a full card](../bench-results/2026-12-26-muse-full-card/README.md) writes 46% faster after 40,000 tokens and reads large pictures 7 to 9 times as fast |
+| 0.5.12 | [a faster search in very long chats](../bench-results/2026-12-25-nemochonk-deep-search/README.md) and [a faster start](../bench-results/2026-12-25-nemochonk-first-words/README.md) for NemoChonk | writes NemoChonk 5% faster; reads it 23 to 28% faster in chats of more than 284,000 tokens |
 | 0.5.11 | [Muse Glimmer in 3 bits](../MODELS.md#the-3-bit-file), for cards with 16 GB; [faster in long chats](../bench-results/v0.5.11/README.md); DeepSeek's attention on the matrix units | writes Muse Glimmer INT4 23 to 26% faster after 59,000 tokens and reads it 10 to 13% faster; reads long prompts with DeepSeek 8 to 16% faster |
 | 0.5.10 | the Responses API and [fixes](../bench-results/v0.5.10/README.md) | the same |
 | 0.5.9 | [better guesses and fewer instructions for DeepSeek](../bench-results/v0.5.9/README.md) | writes DeepSeek V4.1 Flash 5% faster |
@@ -21,8 +22,8 @@
 | 0.5.4 | [repeated code is written faster](../bench-results/2026-12-23-copies/README.md) | coding answers 8 to 20% faster, the rest the same |
 | 0.5.3 | [NemoChonk and 8-bit Qwen4 with 32 GB of RAM](../bench-results/2026-12-23-experts-on-ssd/README.md) | the same |
 | 0.5.2 | [Qwen4 35B-A3B Unbound](../MODELS.md#qwen4-35b-a3b-unbound) | the same |
-| 0.5.1 | the [live display](../USAGE.md#live-display) on Linux | the same |
-| 0.5.0 | settings page in the live display; [old parts of a chat in RAM](../bench-results/2026-12-23-kv-spill/README.md), for small cards | the same |
+| 0.5.1 | the status window of that time on Linux | the same |
+| 0.5.0 | settings for every model; [old parts of a chat in RAM](../bench-results/2026-12-23-kv-spill/README.md), for small cards | the same |
 | 0.4.2 | [INT4 files of Muse Glimmer](../MODELS.md#the-int4-files) | the same |
 | 0.4.1 | [GSQ-RCO files of Qwen4](../MODELS.md#qwen4-files-with-experts-in-i-quants-gsq-rco) | the same |
 | 0.4.0 | [Qwen4 in 3 bits](qwen4.md#3-bit-ud-q3_k_xl) | the same |
@@ -37,6 +38,8 @@ Everything in detail: [changelog](../../CHANGELOG.md). `pyroclast --version` tel
 
 Tokens per second, in brackets the change against the measured version before. Versions 0.4.0 to 0.5.1 run the same code on the graphics card as 0.3.0
 for the models that were there before, so they were not measured. 0.5.3 runs the same as 0.5.2; NemoChonk and 4-bit Qwen4 were compared side by side and are as fast.
+
+0.6.1 was not run with BetterBench: ten models were [compared directly with 0.5.12](../bench-results/2026-12-26-page-and-downloads/README.md) and are as fast.
 
 0.5.4 and 0.5.5 look about 1% slower at reading than 0.5.2 here, and with two Qwen4 files the first token comes about 15 ms later. With the same prompts in direct turn, 0.5.4 was
 [as fast as 0.5.3](../bench-results/v0.5.4/README.md#as-fast-as-before) in both, and the code that reads prompts on the graphics card has stayed the same, instruction for instruction.

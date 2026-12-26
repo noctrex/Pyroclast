@@ -12,6 +12,7 @@
 | `src/picture.rs`, `src/qwen4/eyes.rs` | opening pictures; the picture readers |
 | `src/grammar.rs` | JSON schemas as rules for the next token |
 | `src/server.rs`, `src/prompt.rs` | the server, chat layout and tool calls |
+| `src/ui/` | the [page in the browser](USAGE.md#page-in-the-browser): a small server that starts the engine, watches it, reads the sensors and downloads models. `src/ui/page/` is the page itself: HTML, CSS and JavaScript without libraries, built into the program |
 | `tools/` | tests, benchmark and the charts |
 
 ```powershell

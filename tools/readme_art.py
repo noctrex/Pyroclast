@@ -274,27 +274,50 @@ def version_tables(cells):
     return "\n".join(o)
 
 
+def blocks(x, y, text, size, end=False):
+    """A number in the page's block digits (DIGITS in src/ui/page/ui.js, 3 x 5) as the path of an SVG, and its width."""
+    js = (ROOT / "src/ui/page/ui.js").read_text(encoding="utf8")
+    digits = dict(re.findall(r'(\d): "([\u2588 ]{19})"', js[js.index("const DIGITS"):js.index("};", js.index("const DIGITS"))]))
+    wide = lambda c: 2 if c == "," else 4
+    if end: x -= (sum(map(wide, text)) - 1) * size
+    d, s = "", size + .15  # a little overlap, or fine lines show between the blocks
+    for c in text:
+        if c == ",": d += f"M{x:.1f} {y + 4 * size:.1f}h{s}v{size * 1.7:.2f}h-{s}z"
+        else: d += "".join(f"M{x + i % 4 * size:.1f} {y + (i >> 2) * size:.1f}h{s}v{s}h-{s}z" for i in range(19) if digits[c][i] == "\u2588")
+        x += wide(c) * size
+    return d
+
+
 def hero(models):
-    """Name, one line of numbers per model and the idea: a field of experts, some of them glowing on the graphics card (an illustration, not data)."""
-    W, H, rnd = 880, 256 + 44 * len(models), random.Random(7)
+    """The banner, made of the parts of the page in the browser: its logo with the passing light, the field of experts, a panel, its block digits. The field is an illustration, not data."""
+    W, H, rnd = 880, 282 + 42 * len(models), random.Random(7)
+    mono = "font-family=\"ui-monospace,'Cascadia Mono',Consolas,'DejaVu Sans Mono',Menlo,monospace\""
+    page = (ROOT / "src/ui/page/index.html").read_text(encoding="utf8")
+    thin, full = (re.search(rf'<path class="{c}"[^>]* d="([^"]+)"', page)[1] for c in ("thin", "full"))
     told = "; ".join(f"{name}: writes {w} and reads up to {r} tokens per second, first token after {t} ms" for name, w, r, t in models)
     o = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" {FONT} role="img" aria-label="Pyroclast: large AI models on one Radeon graphics card. Measured on an RX 7900 XTX. {told}">',
-         f'<rect width="{W}" height="{H}" rx="14" fill="#17110e"/>']
-    paths = {c: [] for c in ("#2e231d", "#8a3b16", "#d9581c", "#ffa04d")}
-    for c in range(64):
-        for r in range(14):  # hotter towards the lower right
-            heat = (c / 63) * 0.75 + (r / 13) * 0.25 + rnd.gauss(0, 0.16)
-            k = "#ffa04d" if heat > 0.93 else "#d9581c" if heat > 0.76 else "#8a3b16" if heat > 0.62 else "#2e231d"
-            paths[k].append(f"M{370 + c * 7.6:.1f} {28 + r * 11.5:.1f}h4v4h-4z")
-    o += [f'<path fill="{k}" d="{"".join(v)}"/>' for k, v in paths.items()]
-    o += ['<text x="36" y="92" font-size="62" font-weight="700" fill="#fff4ec" letter-spacing="-1.5">Pyroclast</text>',
-          '<text x="39" y="130" font-size="20" fill="#e2cdbf">Large AI models</text>', '<text x="39" y="157" font-size="20" fill="#e2cdbf">on one Radeon graphics card</text>']
-    for x, head in ((520, "writes, tokens/s"), (690, "reads up to, tokens/s"), (843, "first token")): o.append(f'<text x="{x}" y="213" font-size="13" fill="#c9b3a5" text-anchor="end">{head}</text>')
+         '<style>.light{transform:translateX(-160px);animation:pass 7s linear infinite}@keyframes pass{0%{transform:translateX(-160px)}22%,100%{transform:translateX(840px)}}@media (prefers-reduced-motion:reduce){.light{animation:none}}</style>',
+         '<defs><linearGradient id="g" x1="0" x2="1" y1="0" y2=".5"><stop offset="0" stop-color="#fff0e0" stop-opacity="0"/><stop offset=".5" stop-color="#fff0e0"/><stop offset="1" stop-color="#fff0e0" stop-opacity="0"/></linearGradient>',
+         f'<clipPath id="name"><path d="{full}"/></clipPath></defs>',
+         f'<rect width="{W}" height="{H}" rx="10" fill="#17110e"/>']
+    for c in range(24):
+        for r in range(8):  # hotter towards the lower right, as on the page
+            heat = (c / 23) * 0.75 + (r / 7) * 0.25 + rnd.gauss(0, 0.16)
+            k = "#ffc98f" if heat > 1.02 else "#ffa04d" if heat > 0.88 else "#d9581c" if heat > 0.7 else "#8a3b16" if heat > 0.56 else "#2e231d"
+            o.append(f'<circle cx="{550 + c * 13}" cy="{34 + r * 13}" r="3.2" fill="{k}"/>')
+    o += [f'<g transform="translate(24 34) scale(.655)"><path d="{thin}" fill="none" stroke="#8a3b16" stroke-width="1.6"/><path d="{full}" fill="#d9581c"/><g clip-path="url(#name)"><rect class="light" width="150" height="100" fill="url(#g)"/></g></g>',
+          '<text x="31" y="146" font-size="19" fill="#e2cdbf">Large AI models on one Radeon graphics card</text>']
+    top = 178
+    o += [f'<rect x="24.5" y="{top + .5}" width="{W - 49}" height="{H - top - 21}" rx="6" fill="none" stroke="#4a382e"/>',
+          f'<rect x="36" y="{top - 9}" width="56" height="20" fill="#17110e"/><text x="43" y="{top + 5}" font-size="15" font-weight="600" fill="#ffb87a" {mono}>Speed</text>',
+          f'<rect x="{W - 279}" y="{top - 9}" width="243" height="20" fill="#17110e"/><text x="{W - 43}" y="{top + 5}" font-size="13" fill="#a89488" text-anchor="end" {mono}>RX 7900 XTX \u00b7 Ryzen 9 9950X3D</text>']
+    for x, head in ((500, "writes, tokens/s"), (690, "reads up to, tokens/s"), (838, "first token")): o.append(f'<text x="{x}" y="{top + 31}" font-size="13" fill="#a89488" text-anchor="end" {mono}>{head}</text>')
     for r, (name, w, read, t) in enumerate(models):
-        y = 224 + r * 44
-        o += [f'<line x1="36" x2="{W - 36}" y1="{y}" y2="{y}" stroke="#4a382e"/>', f'<text x="37" y="{y + 29}" font-size="19" font-weight="600" fill="#ffb87a">{name}</text>']
-        for x, v in ((520, w), (690, read), (843, t + " ms")): o.append(f'<text x="{x}" y="{y + 30}" font-size="22" font-weight="600" fill="#ffffff" text-anchor="end">{v}</text>')
-    o.append(f'<text x="37" y="{H - 13}" font-size="12" fill="#a08c80">4-bit models, DeepSeek in 2 bits \u00b7 measured with BetterBench on a Radeon RX 7900 XTX with a Ryzen 9 9950X3D</text>')
+        y = top + 42 + r * 42
+        o += [f'<path d="M42 {y + .5}H{W - 42}" stroke="#2e231d"/>', f'<text x="42" y="{y + 28}" font-size="19" fill="#fff4ec">{name}</text>',
+              f'<path fill="#ffa04d" d="{blocks(500, y + 11, w, 4.2, True)}"/>', f'<path fill="#d9581c" d="{blocks(690, y + 11, read, 4.2, True)}"/>',
+              f'<text x="838" y="{y + 28}" font-size="18" fill="#fff4ec" text-anchor="end" {mono}>{t} ms</text>']
+    o.append(f'<path d="M42 {top + 42.5 + len(models) * 42}H{W - 42}" stroke="#2e231d"/><text x="42" y="{H - 34}" font-size="12.5" fill="#a89488">4-bit models, DeepSeek in 2 bits \u00b7 one chat, measured with BetterBench</text>')
     (OUT / "hero.svg").write_text("\n".join(o + ["</svg>\n"]), encoding="utf8", newline="\n")
 
 

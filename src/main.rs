@@ -22,6 +22,7 @@ mod server;
 mod source;
 mod store;
 mod tok;
+mod ui;
 mod unicode;
 mod win;
 
@@ -36,9 +37,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "Pyroclast - NemoChonk Nano 95B, Qwen4 35B-A3B or Muse Glimmer 1.5 30B on this PC, with one Radeon (RDNA 2, 3 or 4)
 
   pyroclast serve [--port 8083,8082] [--park 8]                      OpenAI-compatible server (--park: GiB of RAM for conversations set aside)
+                 [--slots 1]                                        chats at once; more requests than that wait in line
                   [--tailscale on|off]                               discover this machine's Tailscale Serve name (default off)
                   [--hosts NAME,NAME]                                names under which a proxy on this PC is reached
                   [--bind ADDR]                                      address to listen on (default 127.0.0.1: this PC only; 0.0.0.0: the network)
+  pyroclast ui [--port 8090] [--browser off] [--models DIR]           a page in the browser: start and stop models, settings, chat (also without the word ui)
   pyroclast chat TEXT [--file DOCUMENT] [--picture FILE] [--system TEXT] [--effort none|low|high|max]   one answer, printed as it is written
   pyroclast bench [--pp 4096] [--tg 256] [--rounds 3]                speed of reading and writing
   pyroclast logits --ids FILE --from N --out FILE [--mode decode|prefill]   raw logits of both paths
@@ -118,13 +121,17 @@ fn eyes_file(a: &Args) -> Option<PathBuf> {
     match a.str("eyes") { Some("off") => return None, Some(f) => return Some(f.into()), None => {} }
     let model = model_dir(a).ok()?;
     let dir = if model.is_dir() { model } else { model.parent()?.to_path_buf() };
+    let is = |n: &str| (n.starts_with("mmproj-") || n.ends_with("-mmproj.gguf")) && n.ends_with(".gguf");
     let find = |dir: PathBuf, kind: picture::Kind| std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()).map(|e| e.path())
-        .find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); (n.starts_with("mmproj-") || n.ends_with("-mmproj.gguf")) && n.ends_with(".gguf") }) && gguf::Gguf::open(p).is_ok_and(|g| picture::Kind::of(&g) == Some(kind)));
+        .find(|p| p.file_name().is_some_and(|n| is(&n.to_string_lossy())) && gguf::Gguf::open(p).is_ok_and(|g| picture::Kind::of(&g) == Some(kind)));
     let up = dir.parent()?.to_path_buf();
+    // a finetune without one: more training rarely touches the picture reader, so that of another model of its family will do
+    let near = |kind: picture::Kind, wide: i64| gguf::draft_near(&dir, is, |g| picture::Kind::of(g) == Some(kind) && g.int("clip.vision.projection_dim").is_none_or(|n| n == wide));
     if family_guess(a) == tok::Family::DeepSeek { return find(dir, picture::Kind::Deep).or_else(|| find(up, picture::Kind::Deep)); }
-    if family_guess(a) == tok::Family::Qwen { return find(dir.clone(), picture::Kind::Qwen).or_else(|| find(up, picture::Kind::Qwen)); }
-    if family_guess(a) == tok::Family::Muse { return find(dir, picture::Kind::Muse).or_else(|| find(up, picture::Kind::Muse)); }
-    find(up.join("NemoChonk-llama"), picture::Kind::Nemo).or_else(|| find(dir, picture::Kind::Qwen)).or_else(|| find(up, picture::Kind::Qwen))
+    let next = dir.to_string_lossy().to_lowercase().contains("flash-next");
+    if family_guess(a) == tok::Family::Qwen { return find(dir.clone(), picture::Kind::Qwen).or_else(|| find(up, picture::Kind::Qwen)).or_else(|| near(picture::Kind::Qwen, if next { flash::model::H } else { qwen4::model::H } as i64)); }
+    if family_guess(a) == tok::Family::Muse { return find(dir.clone(), picture::Kind::Muse).or_else(|| find(up, picture::Kind::Muse)).or_else(|| near(picture::Kind::Muse, muse::model::H as i64)); }
+    find(up.join("NemoChonk-llama"), picture::Kind::Nemo).or_else(|| near(picture::Kind::Nemo, nemochonk::model::H as i64)).or_else(|| find(dir, picture::Kind::Qwen)).or_else(|| find(up, picture::Kind::Qwen))
 }
 
 fn prefill_cost(a: &Args) -> Result<(f64, Option<f64>), String> {
@@ -186,6 +193,15 @@ fn table_on_disk(a: &Args, g: &gguf::Gguf, draft: bool, vram: usize) -> Result<O
 /// --ple: Qwen4's n-gram table from a file of its own, with its scale if it has one.
 fn other_table(g: &mut gguf::Gguf, file: &str) -> Result<(), String> { g.adopt(std::path::Path::new(file), "per_layer_token_embd.weight", "per_layer_token_embd.scale") }
 
+/// Says so if a draft model lies in another folder than the model's, `dir`.
+fn borrowed(dir: &std::path::Path, file: Option<PathBuf>) -> Option<PathBuf> { if let Some(f) = file.as_ref().filter(|f| f.parent() != Some(dir)) { eprintln!("  this model came without a draft model: guessing ahead with {}", f.display()); } file }
+
+/// Whether a model has a word table for the layers in a format that its kernels take. Only Qwen4 35B-A3B can use them all.
+fn table_fits(g: &gguf::Gguf) -> bool {
+    let qwen = matches!(g.meta.get("general.architecture"), Some(gguf::Value::Str(s)) if s == b"qwen4exp") && !is_next(g);
+    g.tensor("per_layer_token_embd.weight").is_ok_and(|t| gguf::is_table(t.ty) || qwen && gguf::is_more_table(t.ty))
+}
+
 fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let t0 = Instant::now();
     cpu::choose(a.str("simd"))?;
@@ -198,7 +214,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     if let Some(file) = a.str("ple") {
         if !qwen && !deepseek { return Err("--ple is only for Qwen4 and DeepSeek models".into()); }
         other_table(&mut g, file)?;
-    } else if (qwen || deepseek) && !g.tensor("per_layer_token_embd.weight").is_ok_and(|t| gguf::is_table(t.ty)) {
+    } else if (qwen || deepseek) && !table_fits(&g) {
         if let Some(p) = gguf::table_near(&g.dir) { eprintln!("  the word table for the layers comes from {}", p.display()); other_table(&mut g, &p.to_string_lossy())?; }
     }
     // Windows moves VRAM to system RAM when programs together ask for too much, and everything crawls from then on.
@@ -217,7 +233,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
 
     let (m, vram, dg) = if tk.family == tok::Family::Muse {
         // the draft model lies next to the model: dflash-*.gguf or *-dflash.gguf
-        let file = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => std::fs::read_dir(&g.dir).ok().and_then(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); (n.starts_with("dflash-") || n.ends_with("-dflash.gguf")) && n.ends_with(".gguf") }))) };
+        let file = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => borrowed(&g.dir, gguf::draft_near(&g.dir, |n| n.starts_with("dflash-") || n.ends_with("-dflash.gguf"), muse::draft::Draft::fits)) };
         let m = muse::model::Model::load(&g, 16)?;
         let d = file.map(|f| muse::draft::Draft::load(&gguf::Gguf::open_draft(&f)?, 16)).transpose()?;
         let v = m.vram + d.as_ref().map_or(0, |d| d.vram);
@@ -231,7 +247,12 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         (Loaded::D(m), v, None)
     } else if qwen {
         // the draft head lies next to the model: mtp-*.gguf
-        let file = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => std::fs::read_dir(&g.dir).ok().and_then(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("mtp-") && n.ends_with(".gguf") }))) };
+        let file = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => {
+            let (head, wide) = if is_next(&g) { (flash::model::BLOCKS, flash::model::H) } else { (qwen4::model::BLOCKS, qwen4::model::H) };
+            let head = format!("blk.{head}.nextn.eh_proj.weight");
+            let within = g.tensors.contains_key(&head); // then only a head that lies beside the model comes before the model's own
+            borrowed(&g.dir, gguf::draft_near(&g.dir, |n| n.starts_with("mtp-"), |d| !within && d.tensors.get(&head).is_some_and(|t| t.dims == [2 * wide, wide])))
+        } };
         let dg = file.map(|f| gguf::Gguf::open_draft(&f)).transpose()?;
         // or it is part of the file
         let own = dg.is_none() && a.str("draft") != Some("off") && g.tensors.contains_key(&format!("blk.{}.nextn.eh_proj.weight", if is_next(&g) { flash::model::BLOCKS } else { qwen4::model::BLOCKS }));
@@ -239,8 +260,10 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
         let (m, v) = if is_next(&g) { let m = flash::model::Model::load(&g, dg.as_ref().or(own.then_some(&g)), 16, rows)?; let v = m.vram; (Loaded::F(m), v) } else { let m = qwen4::model::Model::load(&g, dg.as_ref().or(own.then_some(&g)), 16, rows)?; let v = m.vram; (Loaded::Q(m), v) };
         let dg = if own { Some(gguf::Gguf::open(&model_dir(a)?)?) } else { dg }; (m, v, dg) } else {
         // the draft head lies next to the model: models\NemoChonk-MTP
-        let dir = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => g.dir.parent().map(|p| p.join("NemoChonk-MTP")).filter(|d| d.is_dir()) };
-        let dg = dir.map(|d| gguf::Gguf::open_draft(&d)).transpose()?;
+        let dir = match a.str("draft") { Some("off") => None, Some(d) => Some(PathBuf::from(d)), None => g.dir.ancestors().skip(1).take(3).map(|p| p.join("NemoChonk-MTP")).find(|d| d.is_dir()) };
+        // or it is part of the file
+        let own = dir.is_none() && a.str("draft") != Some("off") && g.tensors.contains_key(&format!("blk.{}.nextn.eh_proj.weight", nemochonk::model::BLOCKS));
+        let dg = if own { Some(gguf::Gguf::open(&model_dir(a)?)?) } else { dir.map(|d| gguf::Gguf::open_draft(&d)).transpose()? };
         let m = nemochonk::model::Model::load(&g, dg.as_ref(), 16, card > 18.0)?;
         let v = m.vram;
         (Loaded::N(m), v, dg)
@@ -262,7 +285,7 @@ fn load(a: &Args) -> Result<(Box<dyn Engine>, tok::Tokenizer), String> {
     let opt = Options { ssd, ram, cpu_pace, prefill_cpu_cost, prefill_cpu_cost_1k,
         chunk: a.num("chunk", 16384usize)?.clamp(256, 16384).next_multiple_of(128), reserve, card: (card * (1u64 << 30) as f64) as usize, threads: a.num("threads", if cpu::cores().is_empty() { 16 } else { cpu::cores().len() })?.clamp(1, 16), ctx: a.num("ctx", LONGEST)?, ctx_asked: a.str("ctx").is_some() || deepseek /* its context is small: a million tokens cost 0.5% of the places for experts */,
         swaps: a.num("swaps", busy)?, belt: a.str("belt").map(|_| a.num("belt", 1)).transpose()?, guess: a.num("guess", if deepseek { deepseek::args::GT } else { 3 })?, copy: a.num("copy", if tk.family == tok::Family::Muse { 15 } else { 7 })?, bar: a.num("bar", if deepseek || matches!(m, Loaded::F(_)) { 0.45 } else { 0.35 })?, memory: a.num("memory", 160.0)?, checkpoints: a.num("checkpoints", 16)?, park: (a.num("park", 8.0f64)? * (1u64 << 30) as f64) as usize, kv: a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?, profile: Some(g.dir.join(if qwen { "qwen4.eprof" } else if deepseek { "deepseek.eprof" } else { "nemochonk.eprof" })),
-        kv_spill: (kv_spill_gib * (1u64 << 30) as f64) as usize, kv_window: a.num("kv-window", 0usize)?,
+        slots: a.num("slots", 1usize)?.clamp(1, server::MOST_SLOTS), kv_spill: (kv_spill_gib * (1u64 << 30) as f64) as usize, kv_window: a.num("kv-window", 0usize)?,
     };
     let chunk = opt.chunk;
     let mut e: Box<dyn Engine> = match m { Loaded::N(m) => Box::new(nemochonk::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::Q(m) => Box::new(qwen4::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::F(m) => Box::new(flash::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, dg.as_ref(), 16, n, d, k))?), Loaded::M(m, d) => Box::new(muse::engine::Engine::new(m, d, opt)?), Loaded::D(m) => Box::new(deepseek::engine::Engine::new(m, opt, &|m, n, d, k| m.load_experts(&g, 16, n, d, k))?) };
@@ -516,12 +539,59 @@ fn check(a: &Args) -> Result<(), String> {
 
 /// Does guessing change the text? Writes the same continuation again and again from one saved state: without guesses, without
 /// guesses once more (the control), and with guesses.
+/// With --slots: as many chats as there are slots, of different lengths and with different ways to draw, each alone (twice) and then all at
+/// once. The experts stay where they are, because the card and the processor round differently.
+fn same_chats(e: &mut dyn run::Engine, ids: &[u32], start: u32, n: usize) -> Result<(), String> {
+    let k = e.slots();
+    e.opt().swaps = 0;
+    // different beginnings; the longest are past the point from which attention chooses what it looks at
+    let prompts: Vec<Vec<u32>> = (0..k).map(|i| { let len = [1000, 2600, 1023, 4100, 1700, 3000, 1300, 2047][i % 8].min(ids.len() / 2); let from = i * 311 % (ids.len() - len); std::iter::once(start).chain(ids[from..from + len].iter().copied()).collect() }).collect();
+    let draws: Vec<Sampling> = (0..k).map(|i| { let (temp, top_p, top_k, repeat) = [(0.0, 1.0, 0, 1.0), (0.7, 0.95, 0, 1.0), (1.0, 1.0, 0, 1.0), (0.8, 0.9, 40, 1.1)][i % 4]; Sampling { temp, top_p, min_p: 0.0, top_k, seed: 7 + i as u64, penalty: run::Penalty { repeat, ..Default::default() } } }).collect();
+    let read = |e: &mut dyn run::Engine, i: usize, busy: &[usize]| -> Result<usize, String> {
+        let (slot, _) = e.seat(&prompts[i], &[], busy).ok_or("no room for all these chats at once")?;
+        while !e.read(&prompts[i], 2048).2 { if !e.settle(&[busy, &[slot]].concat()).contains(&slot) { return Err("no room for all these chats at once".into()); } e.select(slot); }
+        Ok(slot)
+    };
+    // the first time only fills the slots, so that every later run begins in the same way
+    let mut slots = vec![];
+    for i in 0..k { let s = read(e, i, &slots)?; slots.push(s); }
+    let write = |e: &mut dyn run::Engine, who: &[usize]| -> Result<(Vec<Vec<u32>>, f64), String> {
+        for &i in who { let others: Vec<usize> = who.iter().map(|&j| slots[j]).filter(|&s| s != slots[i]).collect(); if read(e, i, &others)? != slots[i] { return Err(format!("chat {i} went to another slot")); } }
+        let mut out = vec![vec![]; k];
+        let mut left = who.to_vec();
+        for &i in who { e.select(slots[i]); e.begin(*prompts[i].last().unwrap(), n, &draws[i]); }
+        let t = Instant::now();
+        while !left.is_empty() {
+            let mut takers: Vec<_> = out.iter_mut().enumerate().filter(|(i, _)| left.contains(i)).map(|(i, o)| (i, move |x: u32| { o.push(x); true })).collect();
+            let mut pens: Vec<run::Pen> = takers.iter_mut().map(|(i, f)| run::Pen { slot: slots[*i], rules: None, f, over: false }).collect();
+            e.write(&mut pens);
+            let over: Vec<usize> = pens.iter().filter(|p| p.over).map(|p| p.slot).collect();
+            for &s in &over { e.finish(s); }
+            left.retain(|&i| !over.contains(&slots[i]));
+        }
+        Ok((out, t.elapsed().as_secs_f64()))
+    };
+    let one = |e: &mut dyn run::Engine| -> Result<(Vec<Vec<u32>>, f64), String> { let (mut all, mut t) = (vec![], 0.0); for i in 0..k { let (mut o, s) = write(e, &[i])?; all.push(std::mem::take(&mut o[i])); t += s; } Ok((all, t)) };
+    let (alone, t1) = one(e)?;
+    let (again, _) = one(e)?;
+    let (all, t2) = write(e, &(0..k).collect::<Vec<_>>())?;
+    let eq = |x: &[u32], y: &[u32]| x.iter().zip(y).take_while(|(a, b)| a == b).count();
+    let mut bad = 0;
+    for i in 0..k {
+        let (c, g) = (eq(&alone[i], &again[i]), eq(&alone[i], &all[i]));
+        bad += (g < n) as usize;
+        println!("chat {i}, {} tokens, temperature {}: control {c}/{n} identical, beside {} others {g}/{n} identical", prompts[i].len(), draws[i].temp, k - 1);
+    }
+    println!("{k} chats one after another {:.0} tok/s, at once {:.0} tok/s", (n * k) as f64 / t1, (n * k) as f64 / t2);
+    if bad > 0 { Err(format!("{bad} of {k} chats got another text")) } else { Ok(()) }
+}
 fn same(a: &Args) -> Result<(), String> {
     let text = match a.str("text") { Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?, None => SAMPLE.concat() };
     let (at, n, swaps): (String, usize, usize) = (a.str("at").unwrap_or("900,5000").into(), a.num("n", 200)?, a.num("swaps", 0)?);
     let (mut e, tk) = load(a)?;
     let (ids, start) = (tk.encode(&text), tk.first());
     // --json any: the text must be a JSON object, which the model has no mind to write here, so the rules get much to do
+    if e.slots() > 1 { return same_chats(&mut *e, &ids, start, n); }
     let words = a.str("json").map(|_| std::sync::Arc::new(grammar::Words::new(std::sync::Arc::new(tk))));
     for f in at.split(',') {
         let from: usize = f.trim().parse().map_err(|_| format!("--at: '{f}' is not a position"))?;
@@ -662,10 +732,12 @@ fn serve(a: &Args) -> Result<(), String> {
 
 fn main() {
     if std::env::args().nth(1).is_some_and(|a| matches!(a.as_str(), "--version" | "-V" | "version")) { return println!("pyroclast {VERSION}"); }
+    if std::env::args().nth(1).is_some_and(|a| matches!(a.as_str(), "--help" | "-h" | "help")) { return println!("{USAGE}"); }
     let r = Args::parse(std::env::args().skip(1)).inspect(|a| NEXT_TESTS.store(a.str("model") == Some("flash-next"), std::sync::atomic::Ordering::Relaxed)).and_then(|a| match a.pos.first().map(|s| s.as_str()) {
         Some("probe") => gpu_wanted(&a).and_then(probe::run),
         Some("chat") => chat(&a),
         Some("serve") => serve(&a),
+        Some("ui") => ui::run(&a),
         Some("prompt") => {
             let tk = tok::Tokenizer::load(&gguf::Gguf::open(&model_dir(&a)?)?)?;
             for f in &a.pos[1..] {
@@ -689,7 +761,9 @@ fn main() {
         Some("ple-test") => { hip::init(gpu_wanted(&a)?)?; here!(ple_test()) }
         Some("tiles-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::tiles_test() }
         Some("low-test") => { hip::init(gpu_wanted(&a)?)?; here!(low_test(a.pos.get(1).and_then(|n| n.parse().ok()).unwrap_or(200))) }
+        Some("any-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::any_test() }
         Some("beside-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::beside_test() }
+        Some("chats-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::chats_test()?; here!(chats_test()) }
         Some("spill-test") => { hip::init(gpu_wanted(&a)?)?; nemochonk::engine::spill_test()?; here!(spill_test())?; muse::engine::spill_test() }
         Some("choose-test") => { hip::init(gpu_wanted(&a)?)?; here!(choose_test()) }
         Some("search-test") => { hip::init(gpu_wanted(&a)?)?; let p = a.pos.get(1).and_then(|n| n.parse().ok()); for n in p.map_or(vec![1990, 2050, 5003, 16384, 65537, 131070], |p| vec![p]) { here!(search_test(n, a.str("kv").map_or(Ok(run::Kv::F16), run::Kv::parse)?))?; } Ok(()) }
@@ -708,6 +782,8 @@ fn main() {
             println!("{}", v.join(","));
             Ok(())
         }
+        // a double-click on the program
+        None => ui::run(&a),
         _ => Err(USAGE.into()),
     });
     if let Err(e) = r { eprintln!("{e}"); std::process::exit(1); }

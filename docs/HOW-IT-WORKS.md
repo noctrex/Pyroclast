@@ -29,7 +29,14 @@ With `--kv-spill GIB`, old KV blocks move to page-locked RAM and the newest bloc
 During prompt reading, each attention layer fetches the spilled K/V rows of every spilled block into two VRAM staging buffers ahead of time, the next layer while the current one computes, so attention over spilled history stays close to resident speed.
 Muse Glimmer also stages each spilled layer during writing, reusing the same two staging buffers. Its automatic window chooses the largest power of two that preserves the most context and fits both staging buffers: on INT4 at 262K tokens it chose 64 blocks, wrote 199.9 tok/s against 197.5 without spill, and an explicit 8-block window wrote 128.2 tok/s ([measurements](bench-results/2026-12-23-muse-kv-spill/README.md)). NemoChonk and Qwen4 writing still reads spilled blocks directly over PCIe. For Muse Glimmer this applies to the 13 full-context blocks; its 39 sliding-window blocks keep their fixed ring in VRAM.
 
-## Muse Glimmer: a dense model in graphics memory
+## Several agents in one pass
+
+With `--slots`, a pass through the model carries the next token of up to six chats. Most of a pass is the same work for one token or six: the weights
+have to be read from memory either way. Each chat keeps its own state, its own keys and values and its own random numbers, so its text is the one it
+would get alone. What still costs extra are the experts that are not on the card: different topics need different ones, and the processor has to calculate each.
+Guessed tokens take places in the same pass. Pyroclast measures whether they pay; from three chats on they rarely do.
+
+## Muse Glimmer: all on the graphics card
 
 Muse Glimmer is a *dense* model: every token uses all 30 billion parameters, so there are no experts to spread out. It lies in graphics memory as a whole, and
 the processor has little to do. Much of its speed comes from guessing: a draft model proposes the next 15 tokens at once, and where it hesitates, several
